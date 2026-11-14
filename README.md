@@ -1,8 +1,10 @@
-# MD/MM keyboard bindings fork
+# MD/MM keyboard and touch controls
+
+[macOS build instructions](#build-on-macos-without-pgo) · [Touch and Sidecar](#touch-screens-and-sidecar)
 
 This is a small fork of [joelanders/gearmulator-md-mm](https://github.com/joelanders/gearmulator-md-mm),
 based on [PR #100](https://github.com/joelanders/gearmulator-md-mm/pull/100).
-It adds computer-keyboard controls to the shared Machinedrum and Monomachine
+It adds computer-keyboard and multi-touch controls to the shared Machinedrum and Monomachine
 editor for the standalone applications and VST3 plug-ins, including macOS.
 The layout follows the useful parts of [Octemu's keyboard map](https://github.com/markandrus/octemu/blob/3adc0a8e59db4342ee105f937dc620a0039d5b58/src/main.c),
 adapted to the buttons and pages these two machines actually have. Backspace is
@@ -78,7 +80,143 @@ navigation/YES/NO keys, Control/Command combinations are not panel shortcuts.
 
 In a DAW, give the plug-in window keyboard focus and enable sending keys to the
 plug-in if the host requires it. The emulation and audio are unchanged
-from PR #100. The original project's README follows.
+from PR #100.
+
+## Build on macOS without PGO
+
+These commands build Release **standalone apps and VST3 plug-ins** for an
+Apple-silicon Mac (M1 or newer), with PGO explicitly disabled. No profile
+generation or training run is needed.
+
+**1. Install the tools once.** Install [Xcode](https://developer.apple.com/xcode/)
+(27 or newer for full touch support), open it and finish its initial setup.
+Install [Homebrew](https://brew.sh/) if needed, then run in Terminal:
+
+```sh
+sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+brew install cmake ninja
+```
+
+**2. Get this branch, including its dependencies:**
+
+```sh
+git clone --branch dev/multi-touch-support --recurse-submodules https://github.com/nerazin/gearmulator-md-mm-test.git
+cd gearmulator-md-mm-test
+```
+
+**3. Configure once** from the repository folder:
+
+```sh
+cmake -S . -B build-macos -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DGEARMULATOR_MDMM_APPLE_PGO_MODE=none \
+  -DBUILD_TESTING=OFF -DDSP56300_DEBUGGER=OFF \
+  -Dgearmulator_BUILD_JUCEPLUGIN=ON -Dgearmulator_BUILD_FX_PLUGIN=OFF \
+  -Dgearmulator_BUILD_JUCEPLUGIN_Standalone=ON -Dgearmulator_BUILD_JUCEPLUGIN_VST3=ON \
+  -Dgearmulator_BUILD_JUCEPLUGIN_VST2=OFF -Dgearmulator_BUILD_JUCEPLUGIN_AU=OFF \
+  -Dgearmulator_BUILD_JUCEPLUGIN_CLAP=OFF -Dgearmulator_BUILD_JUCEPLUGIN_LV2=OFF \
+  -Dgearmulator_SYNTH_ELEKTRON=ON -Dgearmulator_SYNTH_OSIRUS=OFF \
+  -Dgearmulator_SYNTH_OSTIRUS=OFF -Dgearmulator_SYNTH_VAVRA=OFF \
+  -Dgearmulator_SYNTH_XENIA=OFF -Dgearmulator_SYNTH_NODALRED2X=OFF \
+  -Dgearmulator_SYNTH_JE8086=OFF
+```
+
+For an Intel Mac, replace `arm64` with `x86_64`; for a universal build, use
+`"arm64;x86_64"`. The policy flag allows the bundled dependencies to configure
+with CMake 4.
+
+**4. Compile both machines:**
+
+```sh
+cmake --build build-macos --parallel 4 --target \
+  mdJucePlugin_Standalone mdJucePlugin_VST3 \
+  mmJucePlugin_Standalone mmJucePlugin_VST3
+```
+
+For **Machinedrum only**, keep just the two `mdJucePlugin_...` targets.
+For **Monomachine only**, keep just the two `mmJucePlugin_...` targets.
+For standalone only, omit the `_VST3` targets.
+
+The finished files are inside the repository:
+
+| Format | Folder | Files |
+| --- | --- | --- |
+| Standalone | `bin/plugins/Release/Standalone/` | `Gearmulator MD.app`, `Gearmulator MM.app` |
+| VST3 | `bin/plugins/Release/VST3/` | `Gearmulator MD.vst3`, `Gearmulator MM.vst3` |
+
+Open the apps directly. To use the plug-ins in a DAW, copy the `.vst3` bundles to
+`~/Library/Audio/Plug-Ins/VST3/` and rescan plug-ins. Your own firmware is required
+to run the emulators; it is not included in the build.
+
+**Updating an existing checkout of this fork:** run the following inside its
+folder, then repeat steps 3 and 4. You do not need to clone or reinstall the tools.
+
+```sh
+git fetch origin
+git switch dev/multi-touch-support
+git pull --ff-only origin dev/multi-touch-support
+git submodule update --init --recursive
+```
+
+For the optional PGO workflow, see [Apple optimisation notes](doc/mdmm-apple-optimization.md).
+For finger input through Sidecar, see the OS requirements below.
+
+## Touch screens and Sidecar
+
+On macOS, direct touch uses an AppKit gesture recognizer attached to the editor's
+native view. Apple's expanded Sidecar finger input requires **macOS 27 and iPadOS
+27 or later**. Build with Xcode 27 or newer to include the SDK's per-view gesture
+exclusivity setting. Older Sidecar versions and remote-display software that
+send only one mouse pointer cannot provide independent fingers to this code.
+Trackpad gestures and Apple Pencil pointer input are not treated as multiple
+screen contacts. See [Apple's Sidecar touch guidance](https://developer.apple.com/documentation/technotes/tn3212-adopting-gesture-recognizers-for-sidecar-touch-support).
+
+- Hold physical panel buttons with separate fingers. Each stays down until its
+  finger lifts, even if the finger drifts outside the button. Touching two places
+  on one button keeps it down until both lift. Keyboard and mouse owners remain
+  independent, and held buttons retain the same visible feedback.
+- For COPY, CLEAR, PASTE and other secondary functions, hold the physical
+  FUNCTION button and press the target button with another finger. The shortcut
+  labels (including MM track MUTE labels) are inert for touch; their mouse
+  shortcuts still work. For tap tempo, hold FUNCTION and repeatedly tap TEMPO.
+- MM bank buttons are momentary with touch: hold a bank while selecting a trig,
+  then lift. Their persistent mouse-click latch is not used for touch.
+- Drag up/right to increase a knob and down/left to decrease it. Several knobs
+  can be turned independently while other fingers hold trigs or FUNCTION. The
+  first finger on each knob owns its drag until lift. Mouse and touch drags use
+  the same reduced sensitivity for fine adjustments: at 100% in settings,
+  drags need three times the movement of the original defaults. LCD dragging
+  uses the same reduction. The firmware controls each parameter's value range;
+  the reduction applies equally to continuous parameters and short choice lists.
+- To push a data-entry knob **A–H**, tap it once, lift, then touch the same knob
+  again within 350 ms and keep your finger down. The second contact immediately
+  presses the encoder switch and shades the knob. Drag that finger to turn while
+  pressed; lift to release. Several knobs can be pressed and turned independently.
+  The first tap must be brief (at most 250 ms), with no substantial movement;
+  an ordinary drag or long hold does not arm the gesture. LEVEL, MASTER VOLUME
+  and the MD sound selector remain turn-only, matching the existing switch mapping.
+- Focus loss, hiding, resizing, system cancellation and the keyboard Escape key
+  release touch holds. No touch gesture opens the Escape/settings menu.
+  Settings opened from the keyboard and popups use a single-touch mouse-compatible path; they do
+  not expose the panel underneath. The touch bridge also accepts JUCE touch
+  sources on platforms which supply them.
+
+The `mdPanelTouchTest` and `mmPanelTouchTest` targets exercise independent scan
+rows, FUNCTION chords, disabled touch shortcuts, eight concurrent encoder
+drags, double-tap pushes and pressed turns, wrap direction, mixed-input ownership
+and cancellation without firmware.
+The `MD/MM touch input` workflow builds both products and runs the touch and
+keyboard regression tests with the macOS 27 SDK.
+
+Device validation still matters: on a real Sidecar connection, test FUNCTION +
+RECORD, two held trigs while turning two knobs, tap tempo, ignored COPY/MUTE
+labels, and lifting one of several fingers. Repeat in the standalone and the
+DAW plug-in, then disconnect Sidecar during a hold and check that no input
+remains stuck. Automated contact tests cannot validate the iPad transport or
+every host's window behaviour.
+
+The original project's README follows.
 
 ---
 

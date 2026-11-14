@@ -47,8 +47,7 @@
 namespace mdJucePlugin
 {
 #if JUCE_MAC
-	int currentPanelNativeKeyCode();
-	bool isPanelNativeKeyDown(int _keyCode);
+	int currentPanelNativeKeyCode(bool _keyPress, bool* _repeat = nullptr);
 #endif
 	namespace
 	{
@@ -146,6 +145,10 @@ namespace mdJucePlugin
 
 		// Arbitrary endless-knob value range; only per-move deltas are used.
 		constexpr float g_encoderRange = 100.0f;
+		constexpr double g_touchTapDurationMs = 250.0;
+		constexpr double g_touchDoubleTapIntervalMs = 350.0;
+		constexpr float g_touchTapTravelSquared = 36.0f; // Six logical pixels.
+		constexpr float g_knobDragDistanceScale = 3.0f;
 		constexpr int g_encoderBurstCap = 8;	// max ±1 events emitted per Change
 		constexpr int g_presentationTimerId = 1;
 		constexpr int g_panelTimerId = 2;
@@ -230,7 +233,10 @@ namespace mdJucePlugin
 	Editor::~Editor()
 	{
 		if(auto* const panel = getRmlComponent())
+		{
+			panel->setTouchHandler({});
 			panel->removeKeyListener(this);
+		}
 		juce::Desktop::getInstance().removeFocusChangeListener(this);
 		cancelPanelInputGestures();
 		stopTimer(g_presentationTimerId);
@@ -253,7 +259,7 @@ namespace mdJucePlugin
 		const auto navigationMask = m_navigationPress && m_navigationPress->row == _command
 			? m_navigationPress->mask : 0;
 		const auto argument = static_cast<uint8_t>(
-			_argument | m_keyboardPanelRows.mask(_command) | navigationMask);
+			_argument | m_keyboardPanelRows.mask(_command) | m_touchPanelRows.mask(_command) | navigationMask);
 		auto& plugin = getProcessor().getPlugin();
 		auto& diagnostics = plugin.getRealtimeInstrumentation();
 		const auto model = static_cast<uint32_t>(getModel());
@@ -386,6 +392,9 @@ namespace mdJucePlugin
 		applyPanelSpeeds();
 		createLeds();
 		createPanelAffordances();
+		getRmlComponent()->setTouchHandler(
+			[this](const juceRmlUi::TouchEvent& event) { return handlePanelTouch(event); },
+			[this] { m_encoderTouchTaps.fill(std::nullopt); });
 		applyPixelPerfectPanel();
 
 		// A transfer belongs to the emulated machine, not the lifetime of one
@@ -469,7 +478,7 @@ namespace mdJucePlugin
 					? lcdInteraction::commandFineScale : 1.0;
 				const auto steps = m_lcdDragGesture.drag(*m_lcdInteractionState,
 					mouse.x, mouse.y,
-					std::max(1, percent) / base * modifier, g_encoderBurstCap);
+					std::max(1, percent) / (base * g_knobDragDistanceScale) * modifier, g_encoderBurstCap);
 				if(const auto encoder = m_lcdDragGesture.encoder(); encoder && steps != 0)
 					emitEncoderSteps(static_cast<md::PanelEncoder>(
 						static_cast<unsigned>(md::PanelEncoder::DataEntryA) + *encoder), steps);
@@ -509,8 +518,11 @@ namespace mdJucePlugin
 		const auto enabled = getProcessor().getConfig().getBoolValue(
 			lcdInteraction::configKey, lcdInteraction::defaultEnabled);
 		const auto oldState = m_lcdInteractionState;
+		const auto encoderRow = md::panelEncoderPressPacket(getModel(), md::PanelEncoder::DataEntryA)->row;
+		const bool encoderHeld = (m_panelRows.mask(encoderRow) | m_keyboardPanelRows.mask(encoderRow)
+			| m_touchPanelRows.mask(encoderRow)) != 0;
 		m_lcdInteractionState = enabled && m_frontPanelSnapshotValid
-			? lcdInteraction::classify(m_frontPanelSnapshot, getModel(), m_encoderPress.active())
+			? lcdInteraction::classify(m_frontPanelSnapshot, getModel(), encoderHeld)
 			: std::nullopt;
 		m_lcdInteractionInputChanged = false;
 		const auto identityChanged = oldState.has_value() != m_lcdInteractionState.has_value()
@@ -619,6 +631,8 @@ namespace mdJucePlugin
 			auto* b = findChild<juceRmlUi::ElemButton>(pb.id, false);
 			if(!b)
 				continue;
+			b->SetAttribute("touch-priority", pb.control == md::PanelControl::Function ? 2
+				: panelAffordances::isPatternBank(pb.control) ? 1 : 0);
 
 			const auto packet = md::panelPacket(model, pb.control);
 			if(!packet)
@@ -686,6 +700,7 @@ namespace mdJucePlugin
 				[this](const Rml::Event& _event)
 				{
 					m_mouseOwnsShift = _event.GetParameter<int>("shift_key", 0) != 0;
+					m_encoderTouchTaps.fill(std::nullopt);
 					// A shifted click takes over Shift; a plain click also clears a
 					// stale keyboard hold if the host missed the Shift-up.
 					setKeyboardFunction(false);
@@ -707,7 +722,7 @@ namespace mdJucePlugin
 					if(juceRmlUi::helper::getKeyIdentifier(_event) == Rml::Input::KI_UNKNOWN)
 						panelModifiersChanged(_event);
 					if(juceRmlUi::helper::getKeyIdentifier(_event) != Rml::Input::KI_ESCAPE
-						|| (m_keyboardPanelKeys.empty()
+						|| (m_keyboardPanelKeys.empty() && m_panelTouches.empty()
 							&& m_shiftPanelLatch.empty() && m_activePanelButtons.empty()
 							&& m_panelGesturePackets.empty() && !m_patternBankPacket
 							&& !m_encoderPress.active() && !m_lcdDragGesture.active() && m_panelSteps.empty()))
@@ -878,6 +893,7 @@ namespace mdJucePlugin
 			return;
 
 		element->SetClass(panelAffordances::g_affordanceClass, true);
+		element->SetClass("panelFunctionShortcut", true);
 		juceRmlUi::EventListener::Add(element, Rml::EventId::Mousedown,
 			[this, element, _control](Rml::Event&)
 		{
@@ -960,6 +976,7 @@ namespace mdJucePlugin
 
 	void Editor::cancelPanelInputGestures()
 	{
+		if(auto* panel = getRmlComponent()) panel->cancelTouches();
 		// Do not resume a deferred page request after Escape or focus loss.
 		m_panelSteps.clear();
 		m_panelSettleTicks = 0;
@@ -1055,7 +1072,7 @@ namespace mdJucePlugin
 		// Cancel before the base editor's Rml listener handles Escape by opening
 		// settings. Keep its usual settings shortcut when there is no hold.
 		if(_key.getKeyCode() == juce::KeyPress::escapeKey
-			&& (!m_keyboardPanelKeys.empty() || !m_shiftPanelLatch.empty()
+			&& (!m_keyboardPanelKeys.empty() || !m_panelTouches.empty() || !m_shiftPanelLatch.empty()
 				|| !m_activePanelButtons.empty() || !m_panelGesturePackets.empty()
 				|| m_patternBankPacket || m_encoderPress.active() || m_lcdDragGesture.active() || !m_panelSteps.empty()))
 		{
@@ -1066,18 +1083,24 @@ namespace mdJucePlugin
 		if(!keyboardFunctionModifiers(modifiers))
 			setKeyboardFunction(false); // Also reconcile unbound/host shortcuts after a missed modifier event.
 		// Intercept before RmlUi uses arrows on a focused knob or Enter on the
-		// last mouse target. Record the native key so modifier changes cannot
-		// interrupt a hold on macOS (JUCE clears its key cache on those changes).
+		// last mouse target. Record the native key so key-up can release the
+		// original binding even after a modifier changes the reported character.
 		int nativeKeyCode = -1;
+		bool repeat = false;
 #if JUCE_MAC
-		nativeKeyCode = currentPanelNativeKeyCode();
+		nativeKeyCode = currentPanelNativeKeyCode(true, &repeat);
 #endif
-		return setPanelKey(_key.getKeyCode(), true, modifiers, nativeKeyCode);
+		return setPanelKey(_key.getKeyCode(), true, modifiers, nativeKeyCode, repeat);
 	}
 
 	bool Editor::keyStateChanged(const bool _isKeyDown, juce::Component*)
 	{
-		return !_isKeyDown && releaseInactivePanelKeys(juce::ModifierKeys::getCurrentModifiersRealtime());
+		if(_isKeyDown) return false;
+		int releasedNativeKeyCode = -1;
+#if JUCE_MAC
+		releasedNativeKeyCode = currentPanelNativeKeyCode(false);
+#endif
+		return releaseInactivePanelKeys(juce::ModifierKeys::getCurrentModifiersRealtime(), releasedNativeKeyCode);
 	}
 
 	void Editor::refreshKeyboardFeedback(const std::string& id)
@@ -1097,12 +1120,144 @@ namespace mdJucePlugin
 		panel->enqueueUpdateOnce();
 	}
 
+	bool Editor::handlePanelTouch(const juceRmlUi::TouchEvent& event)
+	{
+		using Phase = juceRmlUi::TouchEvent::Phase;
+		if(event.phase == Phase::End || event.phase == Phase::Cancel)
+		{
+			if(event.phase == Phase::Cancel) m_encoderTouchTaps.fill(std::nullopt);
+			releasePanelTouch(event);
+			return true;
+		}
+		if(event.phase == Phase::Move)
+		{
+			const auto contact = std::find_if(m_panelTouches.begin(), m_panelTouches.end(),
+				[&](const PanelTouch& t) { return t.id == event.id; });
+			if(contact != m_panelTouches.end() && contact->knob)
+			{
+				if(event.position.getDistanceSquaredFrom(contact->startPosition) > g_touchTapTravelSquared)
+					contact->tapCandidate = false;
+				const auto delta = event.position - contact->lastPosition;
+				contact->lastPosition = event.position;
+				if(auto* knob = findChild<juceRmlUi::ElemKnob>(contact->elementId, false))
+					knob->applyTouchDelta({delta.x, delta.y});
+			}
+			return true;
+		}
+		if(settingsOpened()) return false;
+		auto* panel = getRmlComponent();
+		auto* target = panel->getContext()->GetElementAtPoint({event.position.x, event.position.y});
+		if(!target || target->GetOwnerDocument() != getDocument()) return false;
+		// No fake mouse events or Shift/bank latches.
+		// Each contact stays captured on its original physical control.
+		for(auto* element = target; element; element = element->GetParentNode())
+		{
+			if(element->IsClassSet("panelFunctionShortcut")) return true;
+			const auto& id = element->GetId();
+			for(const auto& button : g_panelButtons)
+				if(id == button.id)
+				{
+					const auto packet = md::panelPacket(getModel(), button.control);
+					if(!packet) return true;
+					setKeyboardFunction(false);
+					m_panelTouches.push_back({event.id, id, packet, event.position});
+					m_touchPanelRows.press(*packet);
+					refreshTouchFeedback(id);
+					(void)sendPanelEvent(packet->row, m_panelRows.mask(packet->row));
+					return true;
+				}
+			if(auto* knob = dynamic_cast<juceRmlUi::ElemKnob*>(element);
+				knob && (knob == m_masterVolume || knob == m_soundEncoder || knob == m_levelEncoder
+					|| std::find(m_encoders.begin(), m_encoders.end(), knob) != m_encoders.end()))
+			{
+				const auto encoder = std::find(m_encoders.begin(), m_encoders.end(), knob);
+				const std::optional<unsigned> index = encoder == m_encoders.end() ? std::nullopt
+					: std::optional<unsigned>(static_cast<unsigned>(encoder - m_encoders.begin()));
+				const auto active = std::find_if(m_panelTouches.begin(), m_panelTouches.end(),
+					[&](const PanelTouch& t) { return t.elementId == id; });
+				if(active != m_panelTouches.end())
+				{
+					// Overlapping fingers cannot arm a double-tap or steal a drag.
+					active->tapCandidate = false;
+					if(index) m_encoderTouchTaps[*index].reset();
+					return true;
+				}
+				std::optional<md::PanelPacket> packet;
+				if(index)
+				{
+					auto& tap = m_encoderTouchTaps[*index];
+					if(tap && event.timeMilliseconds >= *tap
+						&& event.timeMilliseconds - *tap <= g_touchDoubleTapIntervalMs)
+						packet = md::panelEncoderPressPacket(getModel(), static_cast<md::PanelEncoder>(*index));
+					tap.reset(); // Consume the pair; a third tap starts a new gesture.
+				}
+				m_panelTouches.push_back({event.id, id, packet, event.position, true, index,
+					event.position, event.timeMilliseconds, index.has_value() && !packet});
+				knob->setTouchDragging(true);
+				if(packet)
+				{
+					m_touchPanelRows.press(*packet);
+					refreshTouchFeedback(id);
+					(void)sendPanelEvent(packet->row, m_panelRows.mask(packet->row));
+					m_lcdInteractionInputChanged = true;
+					updateLcdInteractionState();
+				}
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void Editor::releasePanelTouch(const juceRmlUi::TouchEvent& event)
+	{
+		const auto contact = std::find_if(m_panelTouches.begin(), m_panelTouches.end(),
+			[&](const PanelTouch& t) { return t.id == event.id; });
+		if(contact == m_panelTouches.end()) return;
+		const auto packet = contact->packet;
+		const auto elementId = contact->elementId;
+		const bool knobContact = contact->knob;
+		const auto duration = event.timeMilliseconds - contact->startedAt;
+		if(contact->encoderIndex && contact->tapCandidate && event.phase == juceRmlUi::TouchEvent::Phase::End
+			&& duration >= 0 && duration <= g_touchTapDurationMs
+			&& event.position.getDistanceSquaredFrom(contact->startPosition) <= g_touchTapTravelSquared)
+			m_encoderTouchTaps[*contact->encoderIndex] = event.timeMilliseconds;
+		m_panelTouches.erase(contact);
+		m_touchPanelRows.reset();
+		for(const auto& touch : m_panelTouches)
+			if(touch.packet) m_touchPanelRows.press(*touch.packet);
+		if(packet)
+		{
+			refreshTouchFeedback(elementId);
+			(void)sendPanelEvent(packet->row, m_panelRows.mask(packet->row));
+		}
+		if(knobContact)
+		{
+			if(auto* knob = findChild<juceRmlUi::ElemKnob>(elementId, false)) knob->setTouchDragging(false);
+			if(packet)
+			{
+				m_lcdInteractionInputChanged = true;
+				updateLcdInteractionState();
+			}
+		}
+	}
+
+	void Editor::refreshTouchFeedback(const std::string& id)
+	{
+		if(auto* element = findChild(id, false))
+			element->SetClass("touchHeld", std::any_of(m_panelTouches.begin(), m_panelTouches.end(),
+				[&](const PanelTouch& t) { return t.elementId == id && t.packet.has_value(); }));
+		getRmlComponent()->enqueueUpdateOnce();
+	}
+
 	bool Editor::setPanelKey(const int _rawKeyCode, const bool _pressed,
-		const juce::ModifierKeys _modifiers, const int _nativeKeyCode)
+		const juce::ModifierKeys _modifiers, const int _nativeKeyCode, const bool _repeat)
 	{
 		const auto keyCode = panelKeyCode(_rawKeyCode);
 		const auto held = std::find_if(m_keyboardPanelKeys.begin(), m_keyboardPanelKeys.end(),
-			[keyCode](const KeyboardPanelKey& _key) { return _key.keyCode == keyCode; });
+			[keyCode, _nativeKeyCode](const KeyboardPanelKey& _key)
+			{
+				return _key.keyCode == keyCode || (_nativeKeyCode >= 0 && _key.nativeKeyCode == _nativeKeyCode);
+			});
 		if(!_pressed)
 		{
 			if(held == m_keyboardPanelKeys.end()) return false;
@@ -1118,6 +1273,8 @@ namespace mdJucePlugin
 			if(packet)
 			{
 				(void)sendPanelEvent(packet->row, m_panelRows.mask(packet->row));
+				if(packet->row == md::panelEncoderPressPacket(getModel(), md::PanelEncoder::DataEntryA)->row)
+					updateLcdInteractionState();
 				if(getModel() == md::MachineModel::Monomachine && packet->row <= 0x21)
 					releasePatternBankLatch();
 			}
@@ -1184,6 +1341,9 @@ namespace mdJucePlugin
 			}
 		}
 		if(!packet && track < 0 && page < 0) return false;
+		// Consume repeats of a bound key even after Escape or focus loss cleared
+		// its hold. An autorepeat is never the start of a new panel press.
+		if(_repeat) return true;
 		// Once a hardware button claims Shift, FUNCTION belongs to Shift itself.
 		// Releasing TEMPO (or any other target) must not interrupt a series of taps.
 		if(keyCode != g_functionKey && packet && keyboardFunctionModifiers(_modifiers))
@@ -1194,6 +1354,8 @@ namespace mdJucePlugin
 		{
 			m_keyboardPanelRows.press(*packet);
 			(void)sendPanelEvent(packet->row, m_panelRows.mask(packet->row));
+			if(packet->row == md::panelEncoderPressPacket(model, md::PanelEncoder::DataEntryA)->row)
+				updateLcdInteractionState();
 		}
 		else if(track >= 0)
 			selectMachinedrumTrack(track);
@@ -1204,7 +1366,7 @@ namespace mdJucePlugin
 		return true;
 	}
 
-	bool Editor::releaseInactivePanelKeys(const juce::ModifierKeys _modifiers)
+	bool Editor::releaseInactivePanelKeys(const juce::ModifierKeys _modifiers, const int _releasedNativeKeyCode)
 	{
 		if(m_keyboardPanelKeys.empty()) return false;
 		if(!panelKeyboardAllowed() || !getRmlComponent()->hasKeyboardFocus(true))
@@ -1216,12 +1378,16 @@ namespace mdJucePlugin
 		for(auto i = m_keyboardPanelKeys.size(); i-- > 0;)
 		{
 			const auto& key = m_keyboardPanelKeys[i];
-			bool down = key.keyCode == g_functionKey
-				? keyboardFunctionModifiers(_modifiers)
-				: juce::KeyPress::isKeyCurrentlyDown(key.keyCode);
-#if JUCE_MAC
-			if(key.nativeKeyCode >= 0) down = isPanelNativeKeyDown(key.nativeKeyCode);
-#endif
+			// AppKit can deliver a key that is absent from Quartz's session state,
+			// and JUCE clears its Mac key cache on modifier changes. Only the
+			// matching native key-up or cancellation may end a native hold.
+			bool down;
+			if(key.keyCode == g_functionKey)
+				down = keyboardFunctionModifiers(_modifiers);
+			else if(key.nativeKeyCode >= 0)
+				down = key.nativeKeyCode != _releasedNativeKeyCode;
+			else
+				down = juce::KeyPress::isKeyCurrentlyDown(key.keyCode);
 			if(!down)
 			{
 				setPanelKey(key.keyCode, false);
@@ -1266,7 +1432,7 @@ namespace mdJucePlugin
 			// SYNTHESIS press under FUNCTION, for example, would open the MD LFO.
 			const auto held = [this](const md::PanelPacket& p)
 			{
-				return ((m_keyboardPanelRows.mask(p.row) | m_panelRows.mask(p.row)) & p.mask) != 0;
+				return ((m_keyboardPanelRows.mask(p.row) | m_panelRows.mask(p.row) | m_touchPanelRows.mask(p.row)) & p.mask) != 0;
 			};
 			const auto function = md::panelPacket(getModel(), md::PanelControl::Function);
 			if((function && held(*function)) || held(step.packet)) return;
@@ -1474,9 +1640,9 @@ namespace mdJucePlugin
 		const auto wheelPercent = config.getIntValue("panelWheelSpeedPercent", 100);
 		const auto encoderPercent = config.getIntValue("panelEncoderSpeedPercent", 100);
 
-		// The knob "speed" property is the mouse distance for a full sweep, so a
-		// higher user-facing percentage means a smaller property value. Base values
-		// mirror the skins' RCSS defaults.
+		// "speed" is the mouse/touch distance for a full sweep. Triple that
+		// distance for finer control, including existing saved speed percentages.
+		// Base values mirror the skins; higher percentages still turn faster.
 		const auto isMonomachine = getModel() == md::MachineModel::Monomachine;
 
 		// juceRmlUi::Element::getProperty() reads the attribute before the RCSS
@@ -1486,7 +1652,7 @@ namespace mdJucePlugin
 		{
 			if (!_knob || _percent <= 0)
 				return;
-			_knob->SetAttribute("speed", _baseSpeed * 100.0f / static_cast<float>(_percent));
+			_knob->SetAttribute("speed", _baseSpeed * g_knobDragDistanceScale * 100.0f / static_cast<float>(_percent));
 		};
 
 		const float encoderBase = isMonomachine ? 150.0f : 120.0f;
@@ -1494,6 +1660,7 @@ namespace mdJucePlugin
 			apply(knob, encoderBase, encoderPercent);
 		apply(m_levelEncoder, isMonomachine ? 150.0f : 100.0f, encoderPercent);
 		apply(m_soundEncoder, 1360.0f, wheelPercent);
+		apply(m_masterVolume, 100.0f, 100);
 	}
 
 	void Editor::loadInstalledFactoryStorage()
@@ -2169,7 +2336,7 @@ namespace mdJucePlugin
 		if(const auto packet = md::panelEncoderPressPacket(getModel(), _encoder))
 		{
 			_knob->SetAttribute("speedScaleAlt", 1.0f);
-			_knob->SetAttribute("title", "Drag to turn; Alt/Option-click to press; Alt/Option-drag to press and turn");
+			_knob->SetAttribute("title", "Drag to turn; Alt/Option-click to press; touch: double-tap and hold to press, then drag to turn");
 			juceRmlUi::EventListener::Add(_knob, Rml::EventId::Mousedown,
 				[this, _knob, packet](Rml::Event& _event)
 				{
@@ -2456,8 +2623,11 @@ namespace mdJucePlugin
 			return;
 
 		const auto nowMilliseconds = juce::Time::getMillisecondCounterHiRes();
-		// Hosts can miss a native key-up. Only release existing holds here; never
-		// start a panel press from keys used in another window or application.
+		if((!m_panelTouches.empty() || std::any_of(m_encoderTouchTaps.begin(), m_encoderTouchTaps.end(),
+			[](const auto& tap) { return tap.has_value(); })) && !panelKeyboardAllowed())
+			getRmlComponent()->cancelTouches();
+		// Reconcile modifiers, non-native holds and focus without starting a
+		// press from keys used in another window or application.
 		const auto modifiers = juce::ModifierKeys::getCurrentModifiersRealtime();
 		releaseInactivePanelKeys(modifiers);
 		if(!modifiers.isShiftDown())

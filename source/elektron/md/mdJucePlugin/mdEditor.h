@@ -37,6 +37,7 @@ namespace juceRmlUi
 	class ElemButton;
 	class ElemCanvas;
 	class ElemKnob;
+	struct TouchEvent;
 }
 
 namespace md
@@ -134,9 +135,12 @@ namespace mdJucePlugin
 		void panelModifiersChanged(const Rml::Event& _event);
 		void setKeyboardFunction(bool _pressed);
 		void refreshKeyboardFeedback(const std::string& id);
+		bool handlePanelTouch(const juceRmlUi::TouchEvent& event);
+		void releasePanelTouch(const juceRmlUi::TouchEvent& event);
+		void refreshTouchFeedback(const std::string& id);
 		bool setPanelKey(int _keyCode, bool _pressed, juce::ModifierKeys _modifiers = {},
-			int _nativeKeyCode = -1);
-		bool releaseInactivePanelKeys(juce::ModifierKeys _modifiers);
+			int _nativeKeyCode = -1, bool _repeat = false);
+		bool releaseInactivePanelKeys(juce::ModifierKeys _modifiers, int _releasedNativeKeyCode = -1);
 		void queuePanelPulse(md::PanelControl _control, int _count = 1);
 		void servicePanelQueue();
 		void servicePanelNavigation();
@@ -215,6 +219,21 @@ namespace mdJucePlugin
 		// Keyboard and mouse holds own their bits independently, including when
 		// both inputs hold the same control. sendPanelEvent combines the rows.
 		md::PanelRowState m_keyboardPanelRows;
+		md::PanelRowState m_touchPanelRows;
+		struct PanelTouch
+		{
+			uint64_t id;
+			std::string elementId;
+			std::optional<md::PanelPacket> packet;
+			juce::Point<float> lastPosition;
+			bool knob = false;
+			std::optional<unsigned> encoderIndex;
+			juce::Point<float> startPosition;
+			double startedAt = 0;
+			bool tapCandidate = false;
+		};
+		std::vector<PanelTouch> m_panelTouches;
+		std::array<std::optional<double>, 8> m_encoderTouchTaps{};
 		struct KeyboardPanelKey
 		{
 			int keyCode;
