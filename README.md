@@ -162,6 +162,36 @@ git submodule update --init --recursive
 For the optional PGO workflow, see [Apple optimisation notes](doc/mdmm-apple-optimization.md).
 For finger input through Sidecar, see the OS requirements below.
 
+### Faster local build with ThinLTO and PGO
+
+Most of the emulation time is spent in ordinary C++ (the ColdFire interpreter, the
+DSP peripherals and the scheduler), so the compiler has a lot to gain from knowing
+which paths are hot. One script builds an instrumented benchmark, trains it on your
+own firmware and then builds both apps and both plug-ins with that profile:
+
+```sh
+GEARMULATOR_MD_FIRMWARE_BIN=/path/to/machinedrum-1.63.bin \
+GEARMULATOR_MM_FIRMWARE_BIN=/path/to/monomachine-1.32b.bin \
+scripts/macos/build_mdmm_pgo_local.sh
+```
+
+The products land in `build/pgo-local/products/Release/`; `bin/plugins` is left
+alone. The profile belongs to the exact sources and compiler, so run the script
+again after pulling changes. It ends by printing the CPU cost of one second of
+audio for both machines, measured by `mdmmPerfBench`. The same tool compares any
+two builds configured with `-DBUILD_TESTING=ON`:
+
+```sh
+cmake --build <build-dir> --target mdmmPerfBench
+GEARMULATOR_MD_FIRMWARE_BIN=... <build-dir>/source/elektron/md/mdLibTest/mdmmPerfBench md
+```
+
+On Machinedrum OS 1.63 the link between the two DSPs is carried as block transfers
+by default, which is where most of the Machinedrum's saving comes from. Its output
+is the same waveform as before, moved by whole 32-sample blocks. To compare with
+the older word-by-word link, start the app or host with
+`GEARMULATOR_MDMM_BLOCK_LINK=0`.
+
 ## Touch screens and Sidecar
 
 On macOS, direct touch uses an AppKit gesture recognizer attached to the editor's

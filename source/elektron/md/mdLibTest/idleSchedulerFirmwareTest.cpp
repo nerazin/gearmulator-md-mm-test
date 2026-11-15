@@ -81,6 +81,10 @@ namespace
 		return hw;
 	}
 
+	// One scheduler step has to cover it: longer than the largest delta below, shorter than the
+	// Monomachine quantum (5 us, 200 ColdFire cycles).
+	constexpr uint64_t g_longSlice = 192;
+
 	void compare(const std::vector<uint8_t>& rom, uint64_t now,
 		unsigned source, uint64_t delta, uint64_t targetCycles,
 		const md::MachineModel model)
@@ -106,7 +110,7 @@ namespace
 			"publication moved across an instruction boundary");
 		require((source ? a->getDspProducer() : a->getDspMixer()).hasDeferredHostRx()
 			== (source ? b->getDspProducer() : b->getDspMixer()).hasDeferredHostRx(), "pending latch differs");
-		if(targetCycles == 512)
+		if(targetCycles == g_longSlice)
 			require(portB.hostRxWordsAvailable() == 1, "word never became visible");
 		require(std::memcmp(static_cast<m68ki_cpu_core*>(a->getUC().getCpuState()),
 			static_cast<m68ki_cpu_core*>(b->getUC().getCpuState()), sizeof(m68ki_cpu_core)) == 0,
@@ -123,7 +127,7 @@ namespace
 			for(unsigned source = 0; source < 2; ++source)
 				for(uint64_t delta : {uint64_t{0}, uint64_t{1}, uint64_t{2}, uint64_t{15},
 					uint64_t{16}, uint64_t{17}, uint64_t{63}, uint64_t{129}})
-					for(uint64_t target : {delta > 2 ? delta - 1 : uint64_t{2}, delta + 1, delta + 3, uint64_t{512}})
+					for(uint64_t target : {delta > 2 ? delta - 1 : uint64_t{2}, delta + 1, delta + 3, g_longSlice})
 					{
 						compare(rom, now, source, delta, target, model);
 						++cases;

@@ -75,7 +75,7 @@ namespace
 			&& md.hostTransmitBackpressureReleaseUcCycles == 200'000
 			&& !md.exactEssiCycleDeadlines,
 			"Machinedrum transport policy changed during consolidation")
-			&& check(mm.backgroundQuantumMicroseconds == 30.0
+			&& check(mm.backgroundQuantumMicroseconds == 5.0
 				&& mm.catchUpMaxDspCycles == 100'000
 				&& mm.hostReceiveIrqMinWords == 1
 				&& mm.hostReceiveQueueCapacityWords == 16
