@@ -23,10 +23,15 @@ set(SOURCES
 	mdLcdViewport.h
 	mdPixelPerfectPanel.cpp mdPixelPerfectPanel.h
 	mdPanelAffordances.h
+	mdPanelMidiController.cpp mdPanelMidiController.h
+	mdPanelMidiDriver.cpp mdPanelMidiDriver.h
+	mdPanelMidiService.cpp mdPanelMidiService.h
+	mdPanelMidiMap.cpp mdPanelMidiMap.h
 	mdPluginEditorState.cpp mdPluginEditorState.h
 	mdProductSkinPolicy.h
 	mdProductSkins.h
 	mdPluginProcessor.cpp mdPluginProcessor.h
+	mdStandalonePlusDrivePersistence.cpp mdStandalonePlusDrivePersistence.h
 	mdStorageImage.cpp mdStorageImage.h
 	mdPluginEntry.cpp
 
@@ -40,21 +45,22 @@ set(SOURCES
 	skins/mmSfx60/mmKnobs.rcss
 	skins/mmSfx60/mmSfx60.rcss
 	mdSettingsPanelFeel.cpp mdSettingsPanelFeel.h
+	mdSettingsPanelMidi.cpp mdSettingsPanelMidi.h
 	mdSettingsAudioInput.cpp mdSettingsAudioInput.h
 	mdSettingsOsVersion.cpp mdSettingsOsVersion.h
 )
 
 set(COMMON_ASSETS
-	"../../../jucePluginData/elektronKnobBlankAtlas.png"
-	"../../../jucePluginData/elektronMasterKnobAtlas.png"
-	"../../../jucePluginData/elektronButtonBevelAtlas.png"
-	"../../../jucePluginData/elektronLedLens.png"
-	"../../../jucePluginData/elektronLedLensSoft.png"
-	"../../../jucePluginData/elektronPlayTriangle.png"
+	"../../../framework/juce/jucePluginData/elektronKnobBlankAtlas.png"
+	"../../../framework/juce/jucePluginData/elektronMasterKnobAtlas.png"
+	"../../../framework/juce/jucePluginData/elektronButtonBevelAtlas.png"
+	"../../../framework/juce/jucePluginData/elektronLedLens.png"
+	"../../../framework/juce/jucePluginData/elektronLedLensSoft.png"
+	"../../../framework/juce/jucePluginData/elektronPlayTriangle.png"
 	"parameterDescriptions_md.json"
 	"parameterDescriptions_mm.json"
-	"../../../jucePluginData/elektron_panel.rcss"
-	"../../../jucePluginData/elektron_materials.rcss")
+	"../../../framework/juce/jucePluginData/elektron_panel.rcss"
+	"../../../framework/juce/jucePluginData/elektron_materials.rcss")
 file(GLOB MD_SKIN_ASSETS CONFIGURE_DEPENDS
 	"skins/mdDefault/*.png" "skins/mdDefault/*.rml" "skins/mdDefault/*.rcss"
 	"skins/mdDefault/*.ttf" "skins/mdDefault/*.lua")
@@ -64,9 +70,11 @@ file(GLOB MM_SKIN_ASSETS CONFIGURE_DEPENDS
 
 juce_add_binary_data(mdJucePlugin_BinaryData SOURCES
 	${COMMON_ASSETS} "tus_settings_gui_Machinedrum.rml"
+	"tus_settings_panelmidi_Machinedrum.rml"
 	"tus_settings_dspaudio_Machinedrum.rml" ${MD_SKIN_ASSETS})
 juce_add_binary_data(mmJucePlugin_BinaryData SOURCES
 	${COMMON_ASSETS} "tus_settings_gui_Monomachine.rml"
+	"tus_settings_panelmidi_Monomachine.rml"
 	"tus_settings_dspaudio_Monomachine.rml" ${MM_SKIN_ASSETS})
 
 if(APPLE)
@@ -146,7 +154,7 @@ if(BUILD_TESTING)
 		NEEDS_MIDI_OUTPUT FALSE COPY_PLUGIN_AFTER_BUILD FALSE
 		PLUGIN_MANUFACTURER_CODE GmPv PLUGIN_CODE Tmpc FORMATS VST3
 		PRODUCT_NAME "Gearmulator MIDI Program Probe")
-	target_sources(mdProgramChangeProbe PRIVATE ../../../pluginTester/programChange/programChangeProbe.cpp)
+	target_sources(mdProgramChangeProbe PRIVATE ../../../framework/tools/pluginTester/programChange/programChangeProbe.cpp)
 	removeJuceDependencies(mdProgramChangeProbe)
 	target_link_libraries(mdProgramChangeProbe PRIVATE juce_plugin_modules)
 	target_compile_definitions(mdProgramChangeProbe PUBLIC
@@ -160,7 +168,7 @@ if(BUILD_TESTING)
 		NEEDS_MIDI_OUTPUT FALSE COPY_PLUGIN_AFTER_BUILD FALSE
 		PLUGIN_MANUFACTURER_CODE GmPv PLUGIN_CODE Tmpl FORMATS VST3
 		PRODUCT_NAME "Gearmulator Legacy MIDI Program Probe")
-	target_sources(mdProgramChangeLegacyProbe PRIVATE ../../../pluginTester/programChange/programChangeProbe.cpp)
+	target_sources(mdProgramChangeLegacyProbe PRIVATE ../../../framework/tools/pluginTester/programChange/programChangeProbe.cpp)
 	removeJuceDependencies(mdProgramChangeLegacyProbe)
 	target_link_libraries(mdProgramChangeLegacyProbe PRIVATE juce_plugin_modules)
 	target_compile_definitions(mdProgramChangeLegacyProbe PUBLIC JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1)
@@ -210,6 +218,28 @@ if(BUILD_TESTING)
 			LABELS "LcdInteraction;LocalCorpus")
 		set_property(TARGET mdLcdInteractionCorpusTest PROPERTY FOLDER "Elektron/test")
 	endif()
+
+	add_executable(mdPanelMidiMapTest mdPanelMidiMapTest.cpp mdPanelMidiMap.cpp)
+	target_link_libraries(mdPanelMidiMapTest PRIVATE mdLib)
+	add_test(NAME mdPanelMidiMapTest COMMAND mdPanelMidiMapTest)
+	set_tests_properties(mdPanelMidiMapTest PROPERTIES LABELS "UnitTest;Panel;MIDI")
+	set_property(TARGET mdPanelMidiMapTest PROPERTY FOLDER "Elektron/test")
+
+	add_executable(mdPanelMidiControllerTest mdPanelMidiControllerTest.cpp
+		mdPanelMidiController.cpp mdPanelMidiMap.cpp)
+	target_link_libraries(mdPanelMidiControllerTest PRIVATE mdLib)
+	add_test(NAME mdPanelMidiControllerTest COMMAND mdPanelMidiControllerTest)
+	set_tests_properties(mdPanelMidiControllerTest PROPERTIES LABELS "UnitTest;Panel;MIDI")
+	set_property(TARGET mdPanelMidiControllerTest PROPERTY FOLDER "Elektron/test")
+
+	add_executable(mdPanelMidiServiceTest mdPanelMidiServiceTest.cpp
+		mdPanelMidiService.cpp mdPanelMidiDriver.cpp mdPanelMidiController.cpp mdPanelMidiMap.cpp)
+	target_link_libraries(mdPanelMidiServiceTest PRIVATE mdLib juce_plugin_modules)
+	target_compile_definitions(mdPanelMidiServiceTest PRIVATE
+		JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1)
+	add_test(NAME mdPanelMidiServiceTest COMMAND mdPanelMidiServiceTest)
+	set_tests_properties(mdPanelMidiServiceTest PROPERTIES LABELS "UnitTest;Panel;MIDI" TIMEOUT 30)
+	set_property(TARGET mdPanelMidiServiceTest PROPERTY FOLDER "Elektron/test")
 
 	add_executable(mdLcdEditorPointerTest mdLcdEditorPointerTest.cpp)
 	target_include_directories(mdLcdEditorPointerTest PRIVATE
@@ -366,6 +396,21 @@ if(BUILD_TESTING)
 			LABELS "Integration;FirmwareTest;Soak"
 			SKIP_RETURN_CODE 77 TIMEOUT 900)
 	endif()
+
+	# Includes a genuinely cross-process ownership check (it re-launches itself).
+	add_executable(mdStandalonePlusDrivePersistenceTest
+		mdStandalonePlusDrivePersistenceTest.cpp)
+	target_link_libraries(mdStandalonePlusDrivePersistenceTest PRIVATE
+		mdJucePlugin jucePluginEditorLib mdLib juce_plugin_modules)
+	target_include_directories(mdStandalonePlusDrivePersistenceTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/../../..)
+	target_compile_definitions(mdStandalonePlusDrivePersistenceTest PRIVATE
+		JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1)
+	set_property(TARGET mdStandalonePlusDrivePersistenceTest PROPERTY FOLDER "Elektron/test")
+	add_test(NAME mdStandalonePlusDrivePersistenceTest
+		COMMAND mdStandalonePlusDrivePersistenceTest)
+	set_tests_properties(mdStandalonePlusDrivePersistenceTest PROPERTIES
+		LABELS "UnitTest" TIMEOUT 60)
 
 	add_executable(mdProjectStateRestoreTest mdProjectStateRestoreTest.cpp)
 	target_link_libraries(mdProjectStateRestoreTest PRIVATE

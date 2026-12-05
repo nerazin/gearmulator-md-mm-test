@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "mdblocklink.h"
+#include "mmblocklink.h"
 #include "mddsp.h"
 #include "mdfrontpanel.h"
 #include "mdhostaudioqueue.h"
@@ -166,6 +167,7 @@ namespace md
 		}
 		size_t queuedMidiRxBytes() const { return m_uc.queuedMidiRxBytes(); }
 		size_t midiRxOverflowCount() const { return m_uc.midiRxOverflowCount(); }
+		uint64_t midiTxOverflowCount() const { return m_uc.midiTxOverflowCount(); }
 		uint64_t midiRxConsumedCount() const { return m_uc.midiRxConsumedCount(); }
 
 		Microcontroller& getUC() { return m_uc; }
@@ -173,6 +175,38 @@ namespace md
 		std::vector<uint8_t> copyMainRam() const { return m_uc.copyMainRam(); }
 		std::vector<uint8_t> copyFlashData() const { return m_uc.copyFlashData(); }
 		std::vector<uint8_t> copyUserFlash() const { return m_uc.copyUserFlash(); }
+		// Machinedrum +Drive. The sparse MDPD image is project-owned machine data.
+		// No drive is connected until a project, the standalone checkpoint, or an
+		// explicit user action installs one; an empty copy means "no +Drive".
+		// While first-run UW factory initialization is expected the drive stays
+		// electrically disconnected: OS 1.63 skips writing the factory sample bank
+		// to UW flash when a drive is present, which would change the shared factory
+		// cache. It connects on the reboot that follows initialization.
+		bool hasPlusDrive() const { return m_plusDrivePresent; }
+		// OS 1.63 probes the drive while booting. A drive installed after the
+		// firmware started executing needs a cold reboot before it is used.
+		bool hasFirmwareStarted() const { return m_uc.getCycles() != 0; }
+		bool isPlusDriveConnected() const;
+		std::vector<uint8_t> copyPlusDriveData() const;
+		// Install (and connect) a validated sparse image. Only valid while the
+		// machine is stopped or under the owning Device lock.
+		bool installPlusDrive(const std::vector<uint8_t>& _data, bool _dirty = false);
+		bool plusDriveDirty() const { return m_plusDrivePresent && m_uc.plusDriveDirty(); }
+		// OS 1.63 formats a blank +Drive while booting and then halts at PLEASE REBOOT,
+		// waiting for a power cycle. True once this machine booted with a blank drive
+		// connected and the drive has been quiet for a while after the format wrote it.
+		// The processor answers it with the same in-process reboot the user could request.
+		bool isPlusDriveFormatRebootPending() const
+		{
+			return m_plusDriveFormatRebootPending.load(std::memory_order_acquire);
+		}
+		uint64_t plusDriveGeneration() const { return m_uc.plusDriveGeneration(); }
+		void markPlusDrivePersisted(const uint64_t _generation)
+		{
+			m_uc.markPlusDrivePersisted(_generation);
+		}
+		// Exchange +Drive ownership between two stopped machines in O(1).
+		void exchangePlusDriveState(Hardware& _other);
 		const std::vector<uint8_t>& flashBaseline() const { return m_rom.data(); }
 		bool flashDirty() const { return m_uc.flashDirty(); }
 		bool factoryFlashCacheReady();
@@ -244,8 +278,13 @@ namespace md
 		void notifyHostPumpStateChanged();
 		uint64_t hostRxReadyCycle(uint32_t _dspIndex, uint64_t _dspCycle) const;
 		uint64_t hostCurrentCycle() const { return m_schedUcCyclesDone; }
+		// Called by a DSP's host port bridge when the ColdFire has read that DSP's command vector register and
+		// the host command was still outstanding. See skipHostCommandWait. Machine thread only.
+		void noteHostCommandWait(const uint32_t _dspIndex) { m_hostCommandWaitHint = static_cast<uint8_t>(_dspIndex + 1); }
 		// True once the inter-DSP link runs as block transfers, see mdblocklink.h. Machine thread only.
 		bool isBlockLinkActive() const { return m_blockLink.active; }
+		// Bursts the Monomachine block link has carried, see mmblocklink.h
+		uint64_t getMmBlockLinkBursts() const { return m_mmBlockLink.bursts; }
 		// Diagnostic snapshot. The caller must serialize with the machine thread,
 		// as Device does for its other control-plane observations.
 		TransportScorecard getTransportScorecard() noexcept;
@@ -351,6 +390,8 @@ namespace md
 		void setFrontPanelPublisher(std::shared_ptr<FrontPanelPublisher> _publisher);
 
 		void ensureBufferSize(uint32_t _frames);
+		void updatePlusDriveConnection();
+		void advancePlusDriveFormatWatch();
 		void setHostAudioInputLatency(uint32_t _latency);
 		void queueHostAudioInput(uint32_t _frames);
 		void advanceFactoryFlashCapture();
@@ -364,6 +405,7 @@ namespace md
 		Rom m_rom;
 		const uint64_t m_firmwareFingerprint;
 		bool m_factoryFlashInitializationExpected;
+		bool m_plusDrivePresent = false;
 		Microcontroller m_uc;
 		std::atomic<bool> m_externalInteraction{false};
 		// Set only by traffic that can modify the flash image (host flash
@@ -374,6 +416,11 @@ namespace md
 		std::atomic<bool> m_factoryFlashBaselineDisqualified{false};
 		std::atomic<bool> m_factoryFlashReady{false};
 		std::atomic<bool> m_factoryFlashPreparationReady{false};
+		std::atomic<bool> m_plusDriveFormatRebootPending{false};
+		bool m_plusDriveFormatWatchDecided = false;
+		bool m_plusDriveFormatWatchArmed = false;
+		uint64_t m_plusDriveFormatWatchCommands = 0;
+		uint64_t m_plusDriveFormatWatchCycle = 0;
 		mutable std::mutex m_factoryFlashMutex;
 		std::vector<uint8_t> m_factoryFlashCache;
 		std::vector<uint8_t> m_factoryFlashBaseline;
@@ -440,6 +487,34 @@ namespace md
 		uint64_t m_schedUcCyclesDone  = 0;		// UC cycles executed under the scheduler (processUC)
 		uint32_t m_ucQuietSteps       = 0;		// instructions left before external input is polled again (processUC)
 
+		// Host command wait skip. The Monomachine's ColdFire spins on a DSP's command vector register until the
+		// DSP has taken the host command. While that DSP is ahead of the ColdFire in machine time, every poll
+		// returns the same value and runs nothing; those iterations are accounted in one step.
+		void     skipHostCommandWait(uint32_t _dspIndex, double _subTarget, uint64_t _clampStop);
+		struct HostCommandWait
+		{
+			uint32_t pc = 0;
+			uint32_t dsp = 0;
+			uint64_t instruction = 0;
+			uint64_t cycle = 0;
+		};
+		HostCommandWait m_hostCommandWait;			// the previous poll, to measure one iteration of the loop
+		uint8_t  m_hostCommandWaitHint = 0;			// DSP index + 1 of a poll made by the instruction just executed
+		bool     m_hostCommandWaitSkip = false;
+		bool     m_hostCommandWaitStats = false;
+		uint64_t m_hostCommandWaitSkips = 0;
+		uint64_t m_hostCommandWaitSkippedIterations = 0;
+		uint64_t m_ucInstructionCount = 0;			// ColdFire instructions executed by processUC
+
+		// Instruction runs. After a full processUC pass has found every external source idle, the ColdFire
+		// executes instructions back to back until something needs the per-instruction path again.
+		bool     runUC(uint64_t _sliceStop);
+		bool     m_ucRun = false;
+		bool     m_ucRunStats = false;
+		uint64_t m_ucRuns = 0;
+		uint64_t m_ucRunInstructions = 0;
+		uint32_t m_ucLastInstructionCycles = 0;		// cycles of the most recent one
+
 		// Block link, see mdblocklink.h
 		BlockLink m_blockLink;
 		void blockLinkInstall();
@@ -451,6 +526,34 @@ namespace md
 		bool blockLinkProducerDma(dsp56k::TWord _addr, dsp56k::TWord& _value, bool _write);
 		void blockLinkDeliverHeld();
 		void blockLinkDeliverReverse();
+
+		// Exact skip of wait loops that poll a register (see Hardware::spinSkip in mdblocklink.cpp)
+		struct SpinSkip
+		{
+			uint64_t cycles = 0, instructions = 0, deltaCycles = 0, deltaInstructions = 0;
+			dsp56k::TWord value = 0, pc = 0;
+			bool have = false;
+			uint64_t reads = 0, skips = 0, skippedIterations = 0, skippedCycles = 0;
+		};
+		bool m_spinSkipEnabled = false;
+		bool m_spinSkipStats = false;
+		SpinSkip m_spinPin, m_spinDcr0, m_spinDdr0;
+		// The Monomachine's wait loops (OS 1.32b): DSP1 on the codec output DMA pointer DSR1 at the block start
+		// ($87) and mid-block ($17F), DSP2 on the codec input DMA pointer DDR0 ($18D) and on the block pin ($195)
+		bool m_mmSpinSkip = false;
+		SpinSkip m_spinMmBlockStart, m_spinMmMixerPhase, m_spinMmProducerPhase, m_spinMmPin;
+		void mmSpinSkipInstall();
+		bool mmSpinSkipProducerDma(dsp56k::TWord _addr, dsp56k::TWord& _value, bool _write);
+
+		// Monomachine block link: the same idea for the Monomachine's one-way burst link, see mmblocklink.h
+		MmBlockLink m_mmBlockLink;
+		void mmBlockLinkInstall();
+		void mmBlockLinkEngage();
+		void mmBlockLinkReport() const;
+		bool mmBlockLinkProducerDma(dsp56k::TWord _addr, dsp56k::TWord& _value, bool _write);
+		void mmBlockLinkSendDone();
+		void mmBlockLinkDeliver();
+		void spinSkip(SpinSkip& _s, dsp56k::DSP& _dsp, dsp56k::TWord _loopPc, dsp56k::TWord _value, uint64_t _validUntilCycle);
 		uint64_t m_mmBpSinceUcCycles[2] = {0,0};// MM backpressure: UC cycle+1 when a DSP's stall began (0 = none)
 		bool     m_mdLinkRoeEngaged = false;	// latched at the first DMA4 receive window
 		bool     m_mdLinkAwaitFresh = false;	// waits for DSP2's first word in a receive window
@@ -465,6 +568,12 @@ namespace md
 		std::atomic<bool> m_mmLinkAwaitFresh{false};	// PDRC edge awaits DSP2's DMA reply
 		std::atomic<uint64_t> m_mmLinkStrobeEpoch{0};	// cancels delivery after nested catch-up
 		uint32_t m_mmLinkStrobeLevel = 2;		// mixer-context edge detector; 2 = no level observed yet
+		// Monomachine block sync: DSP1's Port C bit 1 edges reach DSP2 at the DSP2 cycle matching DSP1's write,
+		// not at whatever cycle DSP2 has reached when the scheduler runs that write.
+		bool m_mmTimedSync = false;
+		std::vector<std::pair<uint64_t, dsp56k::TWord>> m_mmSyncEdges;	// (DSP2 cycle, level), oldest first
+		dsp56k::TWord m_mmSyncLevel = 0;
+		uint64_t mmProducerCycleAtMixerNow();
 		bool     m_schedDspOriginLatched[2] = { false, false };	// [0]=mixer/DSP1, [1]=producer/DSP2
 		double   m_schedDspOriginFrame [2]  = { 0.0, 0.0 };		// machine-frame at runnable transition
 		uint64_t m_schedDspOriginCycles[2]  = { 0, 0 };			// getCycles() at that transition

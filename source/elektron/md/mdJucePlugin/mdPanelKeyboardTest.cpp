@@ -513,6 +513,26 @@ int main()
 		}
 		recordLed->SetClass("lit", false);
 
+		// Panel MIDI and the computer keyboard can hold the same button independently.
+		phase = "shared panel MIDI and keyboard";
+		auto midiPanel = processor.getPanelRows().port(md::PanelInputSource::Midi);
+		const auto record = performance[0].packet;
+		const auto send = [&](const md::PanelPacket& packet)
+		{
+			(void)processor.sendPanelEvent(packet.row, packet.mask);
+			capture.drain();
+		};
+		press('j');
+		send(midiPanel.press(record));
+		send(midiPanel.release(record));
+		require(capture.rows[record.row - 0x20] == record.mask, "MIDI release dropped the keyboard hold");
+		send(midiPanel.press(record));
+		release('j');
+		capture.drain();
+		require(capture.rows[record.row - 0x20] == record.mask, "keyboard release dropped the MIDI hold");
+		send(midiPanel.release(record));
+		require(capture.rows == Rows{}, "overlapping keyboard and MIDI holds left a button down");
+
 		// A physical TEMPO tap has two edges. Only the first tap presses FUNCTION;
 		// in particular MM sends both buttons on one row, MD on separate rows.
 		phase = "tap tempo";
@@ -847,6 +867,10 @@ int main()
 				require(capture.drain().empty(), "host shortcut reached the machine");
 				noKeyboardFeedback();
 			}
+		// With no patch manager, the framework must leave clipboard shortcuts to the host.
+		for(int key : {'C', 'V'})
+			require(!peer->handleKeyPress(juce::KeyPress(key, juce::ModifierKeys::commandModifier, 0)),
+				"host clipboard shortcut was consumed");
 		// Rml popup focus and a native modal component must keep their keys.
 		peer->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey));
 		require(editor->settingsOpened(), "idle Escape lost the existing settings shortcut");

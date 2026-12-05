@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <functional>
 
+#include "mdplusdrive.h"
+
 namespace md
 {
 	class PlusDrive;
@@ -167,6 +169,13 @@ namespace md
 		{
 			m_mk2PortAInvertedLoopback = _enabled;
 		}
+		// Serial MMC +Drive attached to Port A (Machinedrum UW MKII).
+		void setPlusDriveEnabled(bool _enabled) { m_plusDrive.setEnabled(_enabled); }
+		// The CPU sets the cycle of each SIM access so Port A peripherals can model
+		// pin timing relative to the instruction stream.
+		void setBusCycle(uint64_t _cycle) { m_plusDrive.setBusCycle(_cycle); }
+		PlusDrive& getPlusDrive() { return m_plusDrive; }
+		const PlusDrive& getPlusDrive() const { return m_plusDrive; }
 
 		uint8_t getParallelDirection() const { return m_mem[g_ppddr]; }	// PPDDR
 		uint8_t getParallelData()      const { return computeParallelData(); }	// value a PPDAT read returns
@@ -183,10 +192,6 @@ namespace md
 		}
 		// Optional PC source for the tracer (driver code location evidence).
 		void setPortATracePc(const uint32_t& _pc) { m_portATracePc = &_pc; }
-		// Attach a +Drive responder (device behind Port A bits 2/3). Null = no
-		// +Drive installed: reads observe idle-high lines, exactly as before.
-		void setPlusDrive(PlusDrive* _device) { m_plusDrive = _device; }
-		PlusDrive* getPlusDrive() { return m_plusDrive; }
 		bool portATraceEnabled() const { return m_portATraceEnabled; }
 
 		// --- UART helpers ---------------------------------------------------------
@@ -379,14 +384,12 @@ namespace md
 		uint8_t m_ppInputLevel = 0xff;
 		// MKII motherboard strap: input bit 0 inverts driven output bit 2.
 		bool m_mk2PortAInvertedLoopback = false;
+		PlusDrive m_plusDrive;
 
 		// Port A tracer state (diagnostic only; see setPortATrace).
 		bool m_portATraceEnabled = false;
 		uint64_t* m_portATraceClock = nullptr;
 		const uint32_t* m_portATracePc = nullptr;
-
-		// Optional +Drive device hanging off Port A (see mdplusdrive.h).
-		PlusDrive* m_plusDrive = nullptr;
 
 		std::array<Uart, g_uartCount> m_uart{};
 

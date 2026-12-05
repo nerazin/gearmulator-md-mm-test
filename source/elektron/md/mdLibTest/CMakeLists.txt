@@ -31,9 +31,9 @@ set_tests_properties(mdUartRegisterTest PROPERTIES LABELS "UnitTest;Uart" TIMEOU
 set_property(TARGET mdUartRegisterTest PROPERTY FOLDER "Elektron/test")
 
 # Compile Sim directly so the synthetic CPU uses its own memory callbacks.
-# mdplusdrive.cpp rides along: Sim calls into it (null device when unattached).
-add_executable(mdUartCpuInterruptTest uartCpuInterruptTest.cpp ../mdLib/mdsim.cpp ../mdLib/mdplusdrive.cpp)
-target_link_libraries(mdUartCpuInterruptTest PRIVATE 68kEmu baseLib)
+add_executable(mdUartCpuInterruptTest uartCpuInterruptTest.cpp ../mdLib/mdsim.cpp
+	../mdLib/mdplusdrive.cpp)
+target_link_libraries(mdUartCpuInterruptTest PRIVATE 68kEmu)
 target_include_directories(mdUartCpuInterruptTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 add_test(NAME mdUartCpuInterruptTest COMMAND mdUartCpuInterruptTest)
 set_tests_properties(mdUartCpuInterruptTest PROPERTIES LABELS "UnitTest;Uart" TIMEOUT 10)
@@ -119,7 +119,7 @@ if(BUILD_TESTING)
 	# Build its prerequisites and let CTest fixtures include them in that
 	# focused run, so a core/receive regression cannot silently skip the gate.
 	add_dependencies(mdLibTest mc68kColdFireTimingTest mc68kHdi08ReceiveTest
-		mc68kColdFireDivideTest mdHostRxTimingTest mdHostRxFirmwareTest
+		mc68kColdFireDivideTest mc68kRunLoopTest mdHostRxTimingTest mdHostRxFirmwareTest
 		mdIdleSelfBranchTest mdIdleSchedulerFirmwareTest mdPanelReadinessFirmwareTest
 		mdOsImageTest mdUartRegisterTest mdUartCpuInterruptTest)
 	set_tests_properties(mdHostRxTimingTest PROPERTIES FIXTURES_SETUP MdTimedHostRx)
@@ -142,6 +142,29 @@ set_property(TARGET mmSysexWorkflowTest PROPERTY FOLDER "Elektron/test")
 add_executable(mmSysexExportFirmwareTest mmSysexExportFirmwareTest.cpp)
 target_link_libraries(mmSysexExportFirmwareTest PRIVATE mdLib)
 set_property(TARGET mmSysexExportFirmwareTest PROPERTY FOLDER "Elektron/test")
+
+# Manual, firmware-backed export -> import -> export round trip for the
+# editor's SysEx recorder. Same caller-supplied firmware as above; MM also
+# takes initialized patch RAM.
+add_executable(mmSysexRoundTripFirmwareTest mmSysexRoundTripFirmwareTest.cpp)
+target_link_libraries(mmSysexRoundTripFirmwareTest PRIVATE mdLib)
+set_property(TARGET mmSysexRoundTripFirmwareTest PROPERTY FOLDER "Elektron/test")
+add_executable(mdSysexRoundTripFirmwareTest mdSysexRoundTripFirmwareTest.cpp)
+target_link_libraries(mdSysexRoundTripFirmwareTest PRIVATE mdLib)
+set_property(TARGET mdSysexRoundTripFirmwareTest PROPERTY FOLDER "Elektron/test")
+
+# Manual, firmware-backed check of the editor's request-driven export
+# shortcuts through md::Device.
+add_executable(mdSysexDumpExportFirmwareTest sysexDumpExportFirmwareTest.cpp)
+target_link_libraries(mdSysexDumpExportFirmwareTest PRIVATE mdLib)
+set_property(TARGET mdSysexDumpExportFirmwareTest PROPERTY FOLDER "Elektron/test")
+
+add_executable(mdSysexRecorderTest sysexRecorderTest.cpp)
+target_link_libraries(mdSysexRecorderTest PRIVATE mdLib)
+add_test(NAME mdSysexRecorderTest COMMAND mdSysexRecorderTest)
+set_tests_properties(mdSysexRecorderTest PROPERTIES LABELS "UnitTest" TIMEOUT 10)
+set_property(TARGET mdSysexRecorderTest PROPERTY FOLDER "Elektron/test")
+add_dependencies(mdLibTest mdSysexRecorderTest)
 
 add_test(NAME mmDigiProImportAudioOracleTest COMMAND mmSysexWorkflowTest --audio-oracle)
 set_tests_properties(mmDigiProImportAudioOracleTest PROPERTIES LABELS "UnitTest;AudioIo" TIMEOUT 15)
@@ -207,7 +230,17 @@ add_executable(mdPlusDriveTest mdPlusDriveTest.cpp)
 target_link_libraries(mdPlusDriveTest PRIVATE mdLib)
 add_test(NAME mdPlusDriveTest COMMAND mdPlusDriveTest)
 set_tests_properties(mdPlusDriveTest PROPERTIES LABELS "UnitTest")
-set_property(TARGET mdPlusDriveTest PROPERTY FOLDER "Elektron/test")
+set_property(TARGET mdPlusDriveTest PROPERTY FOLDER "Elektron")
+
+# Firmware-backed +Drive smoke test: the OS formats a blank drive, project
+# state carries it into fresh Devices (direct and deferred restore), and the
+# restored firmware reads it back without reformatting.
+add_executable(mdPlusDriveFirmwareTest mdPlusDriveFirmwareTest.cpp)
+target_link_libraries(mdPlusDriveFirmwareTest PRIVATE mdLib)
+add_test(NAME mdPlusDriveFirmwareTest COMMAND mdPlusDriveFirmwareTest)
+set_tests_properties(mdPlusDriveFirmwareTest PROPERTIES
+	LABELS "Integration;FirmwareTest;Uw" SKIP_RETURN_CODE 77 TIMEOUT 600)
+set_property(TARGET mdPlusDriveFirmwareTest PROPERTY FOLDER "Elektron/test")
 
 add_executable(mdStateTest mdStateTest.cpp)
 target_link_libraries(mdStateTest PRIVATE mdLib)
@@ -313,6 +346,24 @@ set_tests_properties(mmSineOracleTest PROPERTIES
 	LABELS "UnitTest;AudioIo" FIXTURES_SETUP MmAudioOracle TIMEOUT 10)
 set_property(TARGET mmAudioFirmwareTest PROPERTY FOLDER "Elektron/test")
 
+# The Monomachine block link is off unless asked for. It engages on OS 1.32b, and the sine fixtures hold with it:
+# the MIDI one is the fixture that showed a zero output sample while codec words still came late (mmblocklink.h).
+add_executable(mmBlockLinkFirmwareTest mmBlockLinkFirmwareTest.cpp)
+target_link_libraries(mmBlockLinkFirmwareTest PRIVATE mdLib)
+if(MSVC)
+	target_compile_options(mmBlockLinkFirmwareTest PRIVATE /fp:precise)
+else()
+	target_compile_options(mmBlockLinkFirmwareTest PRIVATE -fno-fast-math)
+endif()
+add_test(NAME mmBlockLinkFirmwareTest COMMAND mmBlockLinkFirmwareTest)
+add_test(NAME mmBlockLinkSineFirmwareTest COMMAND mmAudioFirmwareTest --sine)
+add_test(NAME mmBlockLinkSineMidiFirmwareTest COMMAND mmAudioFirmwareTest --sine-midi)
+set_tests_properties(mmBlockLinkFirmwareTest mmBlockLinkSineFirmwareTest mmBlockLinkSineMidiFirmwareTest PROPERTIES
+	LABELS "Integration;FirmwareTest;AudioIo" SKIP_RETURN_CODE 77 TIMEOUT 300)
+set_tests_properties(mmBlockLinkSineFirmwareTest mmBlockLinkSineMidiFirmwareTest PROPERTIES
+	ENVIRONMENT "GEARMULATOR_MM_BLOCK_LINK=1")
+set_property(TARGET mmBlockLinkFirmwareTest PROPERTY FOLDER "Elektron/test")
+
 if(BUILD_TESTING)
 	add_dependencies(mdLibTest encoderPressFirmwareTest)
 	# Existing core/audio CI selectors must execute the fixture-free oracle.
@@ -323,7 +374,7 @@ endif()
 
 # Manual packaged-plugin measurement fixture; owns only explicitly supplied data.
 add_executable(mdLatencyFixture EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/source/pluginTester/latency/create_transport_fixture.cpp)
+    ${CMAKE_SOURCE_DIR}/source/framework/tools/pluginTester/latency/create_transport_fixture.cpp)
 target_link_libraries(mdLatencyFixture PRIVATE mdLib)
 set_property(TARGET mdLatencyFixture PROPERTY FOLDER "Elektron/test")
 

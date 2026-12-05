@@ -8,6 +8,8 @@
 #include "mdhardware.h"
 #include "mdplusdrive.h"
 #include "mdsyseximport.h"
+#include "mdsysexdumpexport.h"
+#include "mdsysexrecorder.h"
 
 #include "synthLib/device.h"
 
@@ -66,27 +68,26 @@ namespace md
 			PreparedState& operator=(const PreparedState&) = delete;
 			PreparedState(PreparedState&&) noexcept = default;
 			PreparedState& operator=(PreparedState&&) noexcept = default;
-			~PreparedState();
+			~PreparedState() = default;
 
 		private:
 			friend class Device;
 			friend struct DevicePreparedStateTestAccess;
 
 			PreparedState(std::shared_ptr<const PreparationContext> _context,
-				std::unique_ptr<Hardware> _hardware, const bool _containsFlash)
+				std::unique_ptr<Hardware> _hardware, const bool _containsFlash,
+				const bool _containsPlusDrive)
 				: m_context(std::move(_context)), m_hardware(std::move(_hardware))
 				, m_containsFlash(_containsFlash)
+				, m_containsPlusDrive(_containsPlusDrive)
 			{
 			}
 
 			std::shared_ptr<const PreparationContext> m_context;
 			std::unique_ptr<Hardware> m_hardware;
-			// Virtual +Drive responder owned by the prepared machine so the
-			// drive is present from its first instruction (boot probe) and
-			// any image it formats during preparation carries over at
-			// commit. Adopted by the Device on commit.
-			std::optional<PlusDrive> m_plusDrive;
 			bool m_containsFlash = false;
+			bool m_containsPlusDrive = false;
+			bool m_preservePlusDrive = false;
 			bool m_committed = false;
 			// User RAM (MD kits/patterns/songs) of the machine this
 			// replacement switches away from. Set only when the replacement
@@ -186,7 +187,6 @@ namespace md
 			std::string* _error = nullptr);
 		ProjectStateRestoreStatus projectStateRestoreStatus() const { return m_restoreStatus; }
 		const std::string& projectStateRestoreError() const { return m_restoreError; }
-		const std::string& plusDriveError() const noexcept { return m_plusDriveError; }
 		// The processor's factory-initialization service used to reinstate a
 		// withheld user RAM here on the settled reboot. The host now owns the
 		// authoritative kit store outright, so there is nothing left to
@@ -228,7 +228,8 @@ namespace md
 			return m_hardware->copyPatchRam();
 		}
 		bool captureFactoryFlashCachePersistence(std::string& _filename,
-			FactoryFlashSnapshot& _snapshot, std::string& _error);		static bool materializeFactoryFlashCache(FactoryFlashSnapshot& _snapshot,
+			FactoryFlashSnapshot& _snapshot, std::string& _error);
+		static bool materializeFactoryFlashCache(FactoryFlashSnapshot& _snapshot,
 			const std::shared_ptr<const PreparationContext>& _context,
 			std::string& _error);
 		static bool writeFactoryFlashCachePersistence(const std::string& _filename,
@@ -252,6 +253,10 @@ namespace md
 		void setRamRecordingMode(RamRecordingMode _mode);
 		RamRecordingMode ramRecordingMode() const { return m_ramRecordingMode; }
 		uint64_t hardwareEpoch() const { return m_hardwareEpoch; }
+		// Install a validated +Drive image into the live machine and into any
+		// project-state restore that is still pending, so the pending restore cannot
+		// later replace it. Requires the owning Plugin/processor lock.
+		bool installPlusDrive(const std::vector<uint8_t>& _data, bool _dirty);
 		// All import lifecycle calls require the owning Plugin/processor lock.
 		// Payload ownership remains in TurboMidiTransfer; dialogs carry only tickets.
 		std::optional<SysexImportTicket> beginUserSysexImport();
@@ -262,6 +267,16 @@ namespace md
 			size_t receiveStep, bool receiveModeConfirmed);
 		bool retireUserSysexImport(const SysexImportTicket& ticket, std::vector<uint8_t>& retired);
 		SysexImportProgress userSysexImportProgress() const;
+		// Recording requires the same lock. _storage must already be reserved;
+		// stop() hands the bytes back so they are freed outside the lock.
+		bool startSysexRecording(std::vector<uint8_t>& _storage);
+		bool stopSysexRecording(std::vector<uint8_t>& _bytes, MidiSysexRecordingStatus& _status);
+		const MidiSysexRecordingStatus& sysexRecordingStatus() const { return m_sysexRecorder.status(); }
+		// Request-driven export into the same recorder. The recording is taken with
+		// stopSysexRecording() once progress reports Complete or Failed.
+		bool startSysexDumpExport(SysexDumpScope _scope, bool _saveKitFirst, std::vector<uint8_t>& _storage);
+		void cancelSysexDumpExport() { m_sysexDumpExport.cancel(); }
+		const SysexDumpExportProgress& sysexDumpExportProgress() const { return m_sysexDumpExport.progress(); }
 		void setNativeProgramChangesEnabled(bool _enabled) { m_nativeProgramChangesEnabled = _enabled; }
 		bool nativeProgramChangesEnabled() const { return m_nativeProgramChangesEnabled; }
 		bool isProjectStateRestorePending() const
@@ -372,17 +387,6 @@ namespace md
 		std::shared_ptr<FrontPanelPublisher> m_frontPanelPublisher;
 		std::shared_ptr<const PreparationContext> m_preparationContext;
 		std::unique_ptr<Hardware> m_hardware;
-		// Virtual +Drive: a device-lifetime responder; re-attached to
-		// every replacement Hardware (each has its own Sim). Backing file is
-		// machine-local and shared across OSes; hibernation never touches it.
-		std::optional<PlusDrive> m_plusDrive;
-		std::string m_plusDriveError;
-		bool attachPlusDrive(Hardware& _hardware, const std::string& _homePath,
-			MachineModel _model, std::string* _error = nullptr);
-		// Prepared-state variant (static: prepare functions have no Device
-		// instance). Same behavior, owned by the PreparedState.
-		static bool attachPreparedPlusDrive(PreparedState& _prepared,
-			std::string* _error = nullptr);
 		std::unique_ptr<PreparedState> m_deferredPreparedState;
 		std::shared_ptr<const std::vector<uint8_t>> m_requestedState;
 		synthLib::StateType m_requestedStateType = synthLib::StateTypeGlobal;
@@ -404,6 +408,8 @@ namespace md
 		std::vector<uint8_t> m_canonicalUserRam;
 		const uint64_t m_sysexDeviceId;
 		SysexImportTicket m_sysexTicket;
+		MidiSysexRecorder m_sysexRecorder;
+		SysexDumpExport m_sysexDumpExport;
 		bool m_sysexStarted = false;
 		bool m_sysexPendingCancelled = false;
 		uint64_t m_deferredStateGeneration = 0;

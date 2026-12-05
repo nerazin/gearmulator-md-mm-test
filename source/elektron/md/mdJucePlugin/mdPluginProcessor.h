@@ -1,11 +1,13 @@
 #pragma once
 
 #include "jucePluginEditorLib/pluginProcessor.h"
+#include "mdPanelMidiService.h"
 #include "mdLib/mdtypes.h"
 #include "mdLib/mdpanel.h"
 #include "synthLib/performanceReport.h"
 
 #include <atomic>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,6 +16,8 @@
 
 namespace mdJucePlugin
 {
+	class StandalonePlusDrivePersistence;
+
 	class AudioPluginAudioProcessor : public jucePluginEditorLib::Processor,
 		private juce::Timer
 	{
@@ -24,6 +28,12 @@ namespace mdJucePlugin
 			// factory/storage caches. A disengaged value preserves normal discovery;
 			// an engaged empty value disables the device home path entirely.
 			std::optional<std::string> deviceHomePath;
+			// Tests may route the standalone +Drive checkpoint into an isolated
+			// directory, which also enables standalone persistence outside the
+			// Standalone wrapper. Production leaves this empty.
+			juce::File standalonePlusDriveFile;
+			// Where a project that fails to load is kept. Ephemeral instances without one keep none.
+			std::optional<std::string> rescueFolder;
 		};
 
 	    AudioPluginAudioProcessor();
@@ -51,7 +61,13 @@ namespace mdJucePlugin
 		std::string getDeviceHomePath() const;
 		bool importOsVariant(const juce::File& _sysexFile, juce::String& _result);
 		bool switchOsVariant(uint64_t _fingerprint, juce::String& _result);
+		bool importPlusDriveImage(const juce::File& _source, juce::String& _result);
+		bool exportPlusDriveImage(const juce::File& _target, juce::String& _result);
+		bool resetPlusDrive(juce::String& _result);
+		bool rebootMachinedrum(juce::String& _result);
+		juce::String getPlusDrivePersistenceStatus() const;
 		bool serviceFactoryInitialization();
+		bool serviceFormattedPlusDriveReboot();
 		bool serviceProjectStateRestore();
 		// Reboot the machine with FUNCTION held so firmware enters its EARLY
 		// STARTUP MENU instead of booting normally. Reuses the current project
@@ -84,6 +100,7 @@ namespace mdJucePlugin
 
 	    jucePluginEditorLib::PluginEditorState* createEditorState() override;
 	    synthLib::Device* createDevice() override;
+	    synthLib::Device* newDevice(const synthLib::DeviceCreateParams& _params) override;
 		void getRemoteDeviceParams(synthLib::DeviceCreateParams& _params) const override;
 
 	    pluginLib::Controller* createController() override;
@@ -91,19 +108,53 @@ namespace mdJucePlugin
 		void loadChunkData(baseLib::ChunkReader& _reader) override;
 		bool loadCustomData(const std::vector<uint8_t>& _sourceBuffer) override;
 
+		// Bindings that drive the front panel from this instance's MIDI input.
+		panelMidi::Service& getPanelMidi() { return *m_panelMidi; }
+		bool consumeMidiInput(const synthLib::SMidiEvent& _ev) override;
+
+		// Panel row state shared by the editor (mouse) and panel MIDI. Message
+		// thread only.
+		md::PanelRowMixer& getPanelRows() { return m_panelRows; }
+		// Sends one panel packet to the emulated machine. False if not accepted.
+		bool sendPanelEvent(uint8_t _command, uint8_t _argument);
+
+		// Saving never overwrites a project that did not load. While no machine is running (no
+		// firmware, for example) the project that was handed in is saved back unchanged, and one that
+		// fails to load is first written to a rescue file, named in the error message.
+		void getStateInformation(juce::MemoryBlock& _destData) override;
+		void setStateInformation(const void* _data, int _sizeInBytes) override;
+		// The rescue file written for the last project that failed to load, or empty.
+		std::string getRescuedProjectPath() const;
+
 	private:
 		static BusesProperties createBusesProperties();
 		bool isBusesLayoutSupported(const BusesLayout& _layout) const override;
 		AudioPluginAudioProcessor(md::MachineModel _model,
 			std::vector<uint8_t> _initialPatchRam, bool _allowMcpServer,
 			bool _ephemeralConfig,
-			std::optional<std::string> _deviceHomePath = std::nullopt);
+			std::optional<std::string> _deviceHomePath = std::nullopt,
+			juce::File _standalonePlusDriveFile = {},
+			std::optional<std::string> _rescueFolder = std::nullopt);
+		// Prepare a cold reboot of the live Machinedrum from its own project state,
+		// optionally with a replacement +Drive, then commit it only if nothing
+		// changed meanwhile.
+		bool rebootWithPlusDrive(const std::vector<uint8_t>* _replacement,
+			const juce::String& _operation, juce::String& _result);
+		void initializeStandalonePlusDrivePersistence();
+		// Cold-reboot when a +Drive was installed after the firmware had booted.
+		void rebootForPlusDrive();
+		bool capturePlusDrivePersistenceSnapshot(bool _includeData,
+			uint64_t& _epoch, uint64_t& _generation, bool& _dirty,
+			std::vector<uint8_t>& _data);
+		void acknowledgePlusDrivePersistence(uint64_t _epoch, uint64_t _generation);
 		bool serviceDeferredStateRestore();
 		bool serviceStateRestoreFailure();
 		bool serviceBootModeArmed();
 		void reportBootModeFailure(const std::string& _error);
 		void recordStandaloneStartupDiagnostics();
 		void reportProjectStateRestoreFailure(const std::string& _error);
+		// Writes the project handed in by setStateInformation to a rescue file, once per failed restore.
+		bool rescueUnloadedState(uint64_t _generation, std::string& _path);
 		void timerCallback() override;
 
 		std::unique_ptr<synthLib::PerformanceReport> m_performanceReport;
@@ -112,8 +163,8 @@ namespace mdJucePlugin
 		const md::MachineModel m_model;
 		const std::vector<uint8_t> m_initialPatchRam;
 		const std::optional<std::string> m_deviceHomePath;
+		const juce::File m_standalonePlusDriveFile;
 		std::mutex m_storageLoadMutex;
-		std::mutex m_bootModeMutex;
 		std::mutex m_osSwitchMutex;
 		mutable std::mutex m_osVariantMutex;
 		uint64_t m_osVariantFingerprint = 0;
@@ -123,13 +174,21 @@ namespace mdJucePlugin
 		// emulated cycles. Zero when not waiting.
 		uint64_t m_factoryInitWaitStartCycles = 0;
 		double m_bootModeArmedMilliseconds = 0.0;
+		std::unique_ptr<StandalonePlusDrivePersistence> m_standalonePlusDrive;
 		uint64_t m_reportedRestoreFailureGeneration = 0;
+		const std::optional<std::string> m_rescueFolder;
+		mutable std::mutex m_incomingStateMutex;
+		std::vector<uint8_t> m_incomingState;			// the last project handed to setStateInformation
+		std::optional<uint64_t> m_rescuedGeneration;	// restore generation the rescue file belongs to
+		std::string m_rescuedProjectPath;
 		juce::File m_startupDiagnosticsFile;
 		double m_startupDiagnosticsStartMilliseconds = 0.0;
 		bool m_startupDiagnosticsEnabled = false;
 		std::atomic<uint8_t> m_ramRecordingMode{
 			static_cast<uint8_t>(md::RamRecordingMode::Original)};
 		bool m_ramRecordingModeChunkSeen = false;
+		md::PanelRowMixer m_panelRows;
+		std::unique_ptr<panelMidi::Service> m_panelMidi;
 		JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AudioPluginAudioProcessor)
 	};
 }

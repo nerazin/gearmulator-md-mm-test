@@ -29,9 +29,8 @@ namespace md
 		m_mem[g_imr + 1] = 0xfe;		//            stored big-endian
 
 		m_ppInputLevel = 0xff;			// MD parallel-port inputs idle HIGH
+		m_plusDrive.reset();
 
-		if(m_plusDrive)
-			m_plusDrive->resetTransaction();
 
 		for(auto& t : m_timer)
 			t = Timer{};
@@ -232,16 +231,8 @@ namespace md
 		// UART mode/clock/command config, interrupt controller, ...) is stored so a
 		// subsequent read returns what was written.
 		m_mem[_offset] = _value;
-
-		// +Drive transmit snoop: the device decodes send_raw commands from the
-		// PPDDR=$0c write stream so receive windows can answer statefully.
-		if(m_plusDrive)
-		{
-			if(_offset == g_ppddr)
-				m_plusDrive->onPPDDRWrite(_value);
-			else if(_offset == g_ppdat)
-				m_plusDrive->onPPDATWrite(_value, m_mem[g_ppddr]);
-		}
+		if(_offset == g_ppddr || _offset == g_ppdat)
+			m_plusDrive.portChanged(m_mem[g_ppddr], m_mem[g_ppdat]);
 
 		if(_offset == g_uart2Base + g_uartMr)
 			writeUartMode(g_uartPanel, _value);
@@ -321,6 +312,12 @@ namespace md
 		const uint8_t ddr    = m_mem[g_ppddr];
 		const uint8_t outLat = m_mem[g_ppdat];
 		uint8_t inputLevel = m_ppInputLevel;
+		if(m_plusDrive.enabled())
+		{
+			constexpr uint8_t drivePins = 0xf8;
+			inputLevel = static_cast<uint8_t>((inputLevel & ~drivePins)
+				| (m_plusDrive.inputLevel() & drivePins));
+		}
 		if(m_mk2PortAInvertedLoopback)
 		{
 			// MKII board identification uses an inverted Port A loopback: input
@@ -328,25 +325,8 @@ namespace md
 			inputLevel = static_cast<uint8_t>(
 				(inputLevel & ~uint8_t{0x01}) | ((~outLat & 0x04) >> 2));
 		}
-		// +Drive responder, receive phase only (PPDDR=$04 drives the clock but
-		// releases the data bits): the device decides the data level, while command
-		// decoding and the menu-visible behaviour live in mdplusdrive.cpp.
-		//
-		// An attached device REPLACES the idle level on bits 3-7 (bit3 presence/data,
-		// bits 4-7 the data bus per MAME elektronmono.cpp and the 0x23eedc
-		// upper-nibble poll) rather than OR-ing with it, or a drive-low would be
-		// masked by idle-high. Bits 0-2 (MKII strap, battery, clock) always observe
-		// the board.
-		uint8_t inputMasked = inputLevel;
-		if(m_plusDrive && (ddr & 0x04) && !(ddr & 0x08))
-		{
-			const uint32_t pc = m_portATracePc ? *m_portATracePc : 0;
-			const uint8_t drive = m_plusDrive->dataBitForRead(outLat, pc);
-			inputMasked = static_cast<uint8_t>(
-				(inputLevel & ~uint8_t{0xF8}) | (drive & 0xF8));
-		}
 		return static_cast<uint8_t>(
-			(ddr & outLat) | (static_cast<uint8_t>(~ddr) & inputMasked));
+			(ddr & outLat) | (static_cast<uint8_t>(~ddr) & inputLevel));
 	}
 
 	// -------------------------------------------------------------------------

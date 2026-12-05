@@ -5,12 +5,12 @@
 #include "mdromloader.h"
 #include "mdtypes.h"
 
-	#include "baseLib/filesystem.h"
-	#include "synthLib/realtimeInstrumentation.h"
+#include "baseLib/filesystem.h"
+#include "synthLib/realtimeInstrumentation.h"
 
-	#include <algorithm>
-	#include <atomic>
-	#include <cstdio>
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 
 namespace
 {
@@ -315,87 +315,6 @@ namespace
 
 namespace md
 {
-	// Virtual +Drive attach, on by default (hardware-normal: a first boot with
-	// an empty store runs the firmware's one-time prep, the second shows
-	// +DRIVE). Opt out with GEARMULATOR_MDMM_PLUSDRIVE=0. The responder lives as
-	// long as the Device and is re-attached to every replacement Hardware, each
-	// of which owns its Sim. Backing is machine-local, shared across OSes, and
-	// never part of an OS hibernation slot. setBackingPath loads or auto-creates
-	// the file, so a clean setup needs no manual image.
-	Device::PreparedState::~PreparedState()
-	{
-		if(m_hardware)
-			m_hardware->getUC().getSim().setPlusDrive(nullptr);
-	}
-
-	bool Device::attachPlusDrive(Hardware& _hardware,
-		const std::string& _homePath, const MachineModel _model, std::string* _error)
-	{
-		if(_error)
-			_error->clear();
-		const char* const opt = std::getenv("GEARMULATOR_MDMM_PLUSDRIVE");
-		if((opt != nullptr && opt[0] == '0') || _homePath.empty())
-		{
-			_hardware.getUC().getSim().setPlusDrive(nullptr);
-			return true;
-		}
-		if(!m_plusDrive)
-			m_plusDrive.emplace();
-		m_plusDrive->setMode(PlusDrive::Mode::Canned);
-		m_plusDrive->setServeFlash(true);
-		m_plusDrive->setModel(_model);
-		const std::string path = plusdrive::filename(_homePath, _model);
-		std::string error;
-		if(!m_plusDrive->setBackingPath(path, false, &error))
-		{
-			_hardware.getUC().getSim().setPlusDrive(nullptr);
-			if(_error)
-				*_error = error;
-			std::fprintf(stderr, "[%s] +Drive unavailable: %s\n",
-				_model == MachineModel::Monomachine ? "MM" : "MD", error.c_str());
-			return false;
-		}
-		_hardware.getUC().getSim().setPlusDrive(&*m_plusDrive);
-		std::fprintf(stderr, "[%s] +Drive attached: %s\n",
-			_model == MachineModel::Monomachine ? "MM" : "MD", path.c_str());
-		return true;
-	}
-
-	bool Device::attachPreparedPlusDrive(PreparedState& _prepared, std::string* _error)
-	{
-		if(_error)
-			_error->clear();
-		if(!_prepared.m_hardware || !_prepared.m_context)
-		{
-			if(_error)
-				*_error = "prepared Hardware has no +Drive attachment context";
-			return false;
-		}
-		const char* const opt = std::getenv("GEARMULATOR_MDMM_PLUSDRIVE");
-		if((opt != nullptr && opt[0] == '0')
-			|| _prepared.m_context->m_homePath.empty())
-			return true;
-		if(!_prepared.m_plusDrive)
-			_prepared.m_plusDrive.emplace();
-		auto& drive = *_prepared.m_plusDrive;
-		drive.setMode(PlusDrive::Mode::Canned);
-		drive.setServeFlash(true);
-		drive.setModel(_prepared.m_context->m_model);
-		std::string error;
-		if(!drive.setBackingPath(plusdrive::filename(
-			_prepared.m_context->m_homePath, _prepared.m_context->m_model), true, &error))
-		{
-			if(_error)
-				*_error = error;
-			return false;
-		}
-		_prepared.m_hardware->getUC().getSim().setPlusDrive(&drive);
-		return true;
-	}
-}	// namespace md
-
-namespace md
-{
 	Device::Device(const synthLib::DeviceCreateParams& _params,
 		const std::vector<uint8_t>& _initialPatchRam)
 		: synthLib::Device(_params)
@@ -404,6 +323,8 @@ namespace md
 		, m_preparationContext(new PreparationContext(_params, m_model))
 		, m_mdFlashCacheFilename(mdFlashCacheFilename(_params, m_model))
 		, m_sysexDeviceId(g_sysexDeviceIds.fetch_add(1, std::memory_order_relaxed) + 1)
+		, m_sysexRecorder(m_model)
+		, m_sysexDumpExport(m_model)
 	{
 		auto initialFlash = InitialMdFlash{};
 		// An explicitly selected OS variant always wins: it names the exact image to
@@ -439,10 +360,6 @@ namespace md
 		m_hardware = std::make_unique<Hardware>(romData, romName, m_model,
 			initialPatchRam, m_frontPanelPublisher,
 			initialFlash.flash, initialFlash.cache, FlashSectorOverlay{}, variantBoot);
-		if(!attachPlusDrive(*m_hardware, _params.homePath, m_model, &m_plusDriveError)
-			&& !m_plusDriveError.empty())
-			std::fprintf(stderr, "[MD] +Drive attachment unavailable: %s\n",
-				m_plusDriveError.c_str());
 		if(!variantFailed && variantBoot)
 			m_liveVariantFingerprint = _params.osVariantFingerprint;
 	}
@@ -616,13 +533,6 @@ namespace md
 		// Best effort, teardown thread only: file IO here can overrun audio.
 		hibernateCurrentOs();
 		persistOsUpgradeImage();
-		// Break Sim -> responder ownership before the optional endpoints are
-		// destroyed. This keeps teardown order explicit and prevents a retired
-		// Hardware from observing a dangling +Drive pointer.
-		if(m_hardware)
-			m_hardware->getUC().getSim().setPlusDrive(nullptr);
-		if(m_deferredPreparedState && m_deferredPreparedState->m_hardware)
-			m_deferredPreparedState->m_hardware->getUC().getSim().setPlusDrive(nullptr);
 	}
 
 	bool Device::hibernateCurrentOs(std::string* const _error)
@@ -837,6 +747,8 @@ namespace md
 		if(m_model == MachineModel::Monomachine)
 			return encodeState(_state, patchRam, m_model, _type,
 				stateHardware->copyUserFlash());
+		// Empty when no +Drive is installed: such states stay version 4.
+		const auto plusDrive = stateHardware->copyPlusDriveData();
 		const auto& homePath = m_preparationContext
 			? m_preparationContext->m_homePath : std::string{};
 		// A variant-running machine encodes against its registered image
@@ -864,25 +776,27 @@ namespace md
 			if(osMatches)
 				return encodeStateWithFactoryBaseline(_state, patchRam,
 					stateHardware->copyFlashData(),
-					baseline, stateVariant.image, m_model, _type);
+					baseline, stateVariant.image, m_model, _type, plusDrive);
 			return encodeState(_state, patchRam, stateHardware->copyFlashData(),
-				stateVariant.image, stateVariant.image, m_model, _type);
+				stateVariant.image, stateVariant.image, m_model, _type, plusDrive);
 		}
 		std::vector<uint8_t> factoryBaseline;
 		if(stateHardware->copyFactoryFlashBaseline(factoryBaseline))
 			return encodeStateWithFactoryBaseline(_state, patchRam,
 				stateHardware->copyFlashData(),
-				factoryBaseline, stateHardware->flashBaseline(), m_model, _type);
+				factoryBaseline, stateHardware->flashBaseline(), m_model, _type,
+				plusDrive);
 		FlashSectorOverlay pending;
 		if(stateHardware->copyPendingFlashOverlay(pending))
 			return encodeState(_state, patchRam, pending,
-				stateHardware->flashBaseline(), m_model, _type);
+				stateHardware->flashBaseline(), m_model, _type, plusDrive);
 		// If interaction happened before the first machine-local baseline was
 		// captured, preserve a complete flash image. An absolute sector set records
 		// ROM-equal deletions and lets the replacement boot coherently without waiting
 		// for another factory-initialization pass.
 		return encodeState(_state, patchRam, stateHardware->copyFlashData(),
-			stateHardware->flashBaseline(), stateHardware->flashBaseline(), m_model, _type);
+			stateHardware->flashBaseline(), stateHardware->flashBaseline(), m_model, _type,
+			plusDrive);
 	}
 
 	bool Device::setState(const std::vector<uint8_t>& _state, synthLib::StateType _type)
@@ -989,35 +903,18 @@ namespace md
 			_validated.m_context->m_romData, _validated.m_context->m_romName,
 			_validated.m_context->m_model, _validated.m_hardware->copyPatchRam(),
 			std::shared_ptr<FrontPanelPublisher>{},
-			_validated.m_hardware->copyFlashData(), cache);
+			_validated.m_hardware->copyFlashData(), cache, FlashSectorOverlay{},
+			_validated.m_osVariantFingerprint != 0);
 		if(!replacement->isValid())
 			return {};
+		// The validated candidate held the project +Drive disconnected during its
+		// first-run initialization, so these are still the project's bytes.
+		if(_validated.m_containsPlusDrive
+			&& !replacement->installPlusDrive(_validated.m_hardware->copyPlusDriveData()))
+			return {};
 		auto reboot = std::unique_ptr<PreparedState>(new PreparedState(
-			_validated.m_context, std::move(replacement), true));
+			_validated.m_context, std::move(replacement), true, _validated.m_containsPlusDrive));
 		reboot->m_osVariantFingerprint = _validated.m_osVariantFingerprint;
-
-		// Carry the validated candidate's speculative store, rather than
-		// forking a fresh overlay from the primary. The candidate may have
-		// formatted +Drive while its deferred project state initialized.
-		if(_validated.m_plusDrive)
-		{
-			_validated.m_hardware->getUC().getSim().setPlusDrive(nullptr);
-			auto store = _validated.m_plusDrive->takeStoreForReboot();
-			reboot->m_plusDrive.emplace();
-			auto& drive = *reboot->m_plusDrive;
-			drive.setMode(PlusDrive::Mode::Canned);
-			drive.setServeFlash(true);
-			drive.setModel(_validated.m_context->m_model);
-			drive.adoptStore(std::move(store));
-			drive.resetTransaction();
-			reboot->m_hardware->getUC().getSim().setPlusDrive(&drive);
-		}
-		else
-		{
-			std::string error;
-			if(!attachPreparedPlusDrive(*reboot, &error))
-				return {};
-		}
 		return reboot;
 	}
 
@@ -1163,10 +1060,8 @@ namespace md
 		if(!replacement->isValid())
 			return fail("The replacement machine rejected the OS variant image.");
 		auto prepared = std::unique_ptr<PreparedState>(
-			new PreparedState(_context, std::move(replacement), true));
-		std::string error;
-		if(!attachPreparedPlusDrive(*prepared, &error))
-			return fail(error.c_str());
+			new PreparedState(_context, std::move(replacement), true, false));
+		prepared->m_preservePlusDrive = true;
 		prepared->m_osVariantFingerprint = _fingerprint;
 		// A target OS that has never run initializes its own flash on this
 		// Kits are machine state, not OS content: the live user RAM rides across
@@ -1230,10 +1125,8 @@ namespace md
 		if(!replacement->isValid())
 			return fail("The replacement machine rejected the default boot image.");
 		auto prepared = std::unique_ptr<PreparedState>(
-			new PreparedState(_context, std::move(replacement), true));
-		std::string error;
-		if(!attachPreparedPlusDrive(*prepared, &error))
-			return fail(error.c_str());
+			new PreparedState(_context, std::move(replacement), true, false));
+		prepared->m_preservePlusDrive = true;
 		// Kits are machine state, not OS content: the live user RAM rides across
 		// to the new OS untouched, and the host keeps its own copy regardless.
 		return prepared;
@@ -1399,39 +1292,38 @@ namespace md
 					_context->m_romName, _context->m_model, _context->m_homePath);
 			}
 
-		// The replacement boots whichever image was just resolved, so it is a
-		// variant boot exactly when that image is a registered variant. This must be
-		// settled before construction: Hardware::expectsFactoryFlashInitialization()
-		// keys off it, and a variant machine still doing first-run initialization
-		// has to keep expecting it. Omitting the flag defaulted it to false, so
-		// restoring project state silently replaced an un-settled OS with a machine
-		// that believed it was settled: the settle could never run, no factory
-		// baseline was captured, and SysEx import stayed refused for that OS.
-		uint64_t preparedFp = stateVariantFp;
-		if(!initialFlash.empty())
-			findOsVariantByImage(preparedFp, homePath, model, initialFlash);
+			// The replacement boots whichever image was just resolved, so it is a
+			// variant boot exactly when that image is a registered variant. This must be
+			// settled before construction: Hardware::expectsFactoryFlashInitialization()
+			// keys off it, and a variant machine still doing first-run initialization
+			// has to keep expecting it. Omitting the flag defaulted it to false, so
+			// restoring project state silently replaced an un-settled OS with a machine
+			// that believed it was settled: the settle could never run, no factory
+			// baseline was captured, and SysEx import stayed refused for that OS.
+			uint64_t preparedFp = stateVariantFp;
+			if(!initialFlash.empty())
+				findOsVariantByImage(preparedFp, homePath, model, initialFlash);
 
-		auto replacement = std::make_unique<Hardware>(
-			_context->m_romData, _context->m_romName, _context->m_model, patchRam,
-			std::shared_ptr<FrontPanelPublisher>{},
-			initialFlash, factory.cache, pending, std::vector<uint8_t>{},
-			preparedFp != 0);
-		if(!replacement->isValid())
-			return fail("The replacement Machinedrum machine rejected the restored firmware or memory image.");
-		if(_bootHold)
-			replacement->seedBootHoldPanel(_bootHold->row, _bootHold->mask);
-		auto prepared = std::unique_ptr<PreparedState>(
-			new PreparedState(_context, std::move(replacement),
-				containsFlash));
-		std::string error;
-		if(!attachPreparedPlusDrive(*prepared, &error))
-			return fail(error.c_str());
-		// The committed machine will run this OS: a materialized image
-		// identifies itself by content, otherwise the resolved project
-		// base decides (patch-only states carry no image yet).
-		prepared->m_osVariantFingerprint = preparedFp;
-		return prepared;
-	}
+			auto replacement = std::make_unique<Hardware>(
+				_context->m_romData, _context->m_romName, _context->m_model, patchRam,
+				std::shared_ptr<FrontPanelPublisher>{},
+				initialFlash, factory.cache, pending, std::vector<uint8_t>{},
+				preparedFp != 0);
+			if(!replacement->isValid())
+				return fail("The replacement Machinedrum machine rejected the restored firmware or memory image.");
+			if(_bootHold)
+				replacement->seedBootHoldPanel(_bootHold->row, _bootHold->mask);
+			if(decoded.containsPlusDrive && !replacement->installPlusDrive(decoded.plusDrive))
+				return fail("The project +Drive image could not be installed.");
+			auto prepared = std::unique_ptr<PreparedState>(
+				new PreparedState(_context, std::move(replacement),
+					containsFlash, decoded.containsPlusDrive));
+			// The committed machine will run this OS: a materialized image
+			// identifies itself by content, otherwise the resolved project
+			// base decides (patch-only states carry no image yet).
+			prepared->m_osVariantFingerprint = preparedFp;
+			return prepared;
+		}
 
 		auto replacement = std::make_unique<Hardware>(
 			_context->m_romData, _context->m_romName, _context->m_model, patchRam,
@@ -1441,15 +1333,11 @@ namespace md
 			std::vector<uint8_t>{}, FlashSectorOverlay{}, initialFlash);
 		if(!replacement->isValid())
 			return fail("The replacement Monomachine rejected the restored firmware or memory image.");
-	if(_bootHold)
-		replacement->seedBootHoldPanel(_bootHold->row, _bootHold->mask);
-	auto preparedMm = std::unique_ptr<PreparedState>(
-		new PreparedState(std::move(_context), std::move(replacement),
-			containsFlash));
-	std::string error;
-	if(!attachPreparedPlusDrive(*preparedMm, &error))
-		return fail(error.c_str());
-	return preparedMm;
+		if(_bootHold)
+			replacement->seedBootHoldPanel(_bootHold->row, _bootHold->mask);
+		return std::unique_ptr<PreparedState>(
+			new PreparedState(std::move(_context), std::move(replacement),
+				containsFlash, false));
 	}
 
 	bool Device::commitPreparedState(PreparedState& _prepared)
@@ -1459,109 +1347,22 @@ namespace md
 			|| !_prepared.m_hardware->isValid())
 			return false;
 
-		const char* const plusDriveOpt = std::getenv("GEARMULATOR_MDMM_PLUSDRIVE");
-		const bool plusDriveEnabled = (plusDriveOpt == nullptr || plusDriveOpt[0] != '0')
-			&& m_preparationContext && !m_preparationContext->m_homePath.empty();
-		if(!plusDriveEnabled)
-		{
-			// A mid-preparation opt-out is a real rejection, not a reason to
-			// carry the old live responder into the replacement.
-			if(m_hardware)
-				m_hardware->getUC().getSim().setPlusDrive(nullptr);
-			_prepared.m_hardware->getUC().getSim().setPlusDrive(nullptr);
-			_prepared.m_plusDrive.reset();
-			m_plusDrive.reset();
-		}
-
-		const bool hadLivePlusDrive = static_cast<bool>(m_plusDrive);
-		const auto discardUncommittedResponder = [&]()
-		{
-			if(hadLivePlusDrive)
-				return;
-			if(_prepared.m_hardware)
-				_prepared.m_hardware->getUC().getSim().setPlusDrive(nullptr);
-			m_plusDrive.reset();
-		};
 		const auto clockPercent = getDspClockPercent();
 		_prepared.m_hardware->requestRamRecordingMode(m_ramRecordingMode);
 		_prepared.m_hardware->getDspMixer().getPeriph().getEssiClock()
 			.setSpeedPercent(clockPercent);
-		// A prepared responder is a speculative overlay. If this Device did not
-		// already own a committed store (possible for a detached/replacement
-		// transaction), materialize the process-wide primary before rebasing it.
-		if(!m_plusDrive && _prepared.m_plusDrive && m_preparationContext
-			&& !m_preparationContext->m_homePath.empty())
-		{
-			m_plusDrive.emplace();
-			m_plusDrive->setMode(PlusDrive::Mode::Canned);
-			m_plusDrive->setServeFlash(true);
-			m_plusDrive->setModel(m_model);
-			std::string error;
-			if(!m_plusDrive->setBackingPath(plusdrive::filename(
-				m_preparationContext->m_homePath, m_model), false, &error))
-			{
-				m_plusDrive.reset();
-				std::fprintf(stderr, "[MD] +Drive commit could not open committed store: %s\n",
-					error.c_str());
-				return false;
-			}
-		}
-		if(m_plusDrive && _prepared.m_plusDrive)
-		{
-			std::string error;
-			if(!m_plusDrive->canCommitPrepared(*_prepared.m_plusDrive, &error))
-			{
-				discardUncommittedResponder();
-				std::fprintf(stderr, "[MD] +Drive prepared store is stale: %s\n",
-					error.c_str());
-				return false;
-			}
-		}
-
-		// If the environment disabled +Drive for the candidate, do not discover
-		// a new I/O failure only after swapping Hardware. Prepare the fallback
-		// responder while the old machine is still authoritative.
-		if(!m_plusDrive && !_prepared.m_plusDrive && m_preparationContext
-			&& !m_preparationContext->m_homePath.empty())
-		{
-			std::string error;
-			if(!attachPlusDrive(*_prepared.m_hardware, m_preparationContext->m_homePath,
-				m_model, &error))
-			{
-				discardUncommittedResponder();
-				return false;
-			}
-		}
-
-		bool exchangedPersistentFlash = false;
 		if(m_model == MachineModel::Machinedrum && !_prepared.m_containsFlash)
 		{
 			// Patch-only and legacy states preserve the current sample flash. Both
 			// machines are stopped under the outer Device lock, so exchange ownership
 			// of the multi-megabyte backing stores and factory-capture progress in O(1).
 			if(!_prepared.m_hardware->exchangePersistentFlashState(*m_hardware))
-			{
-				discardUncommittedResponder();
 				return false;
-			}
-			exchangedPersistentFlash = true;
 		}
-		if(m_plusDrive && _prepared.m_plusDrive)
-		{
-			std::string error;
-			if(!m_plusDrive->commitPrepared(*_prepared.m_plusDrive, &error))
-			{
-				if(exchangedPersistentFlash)
-					(void)_prepared.m_hardware->exchangePersistentFlashState(*m_hardware);
-				discardUncommittedResponder();
-				std::fprintf(stderr, "[MD] +Drive prepared store could not be committed: %s\n",
-					error.c_str());
-				return false;
-			}
-			if(!m_plusDrive->persistenceError().empty())
-				std::fprintf(stderr, "[MD] +Drive prepared data is committed in memory but pending persistence: %s\n",
-					m_plusDrive->persistenceError().c_str());
-		}
+		// Patch and explicit OS-switch operations retain the live drive.
+		if(m_model == MachineModel::Machinedrum && !_prepared.m_containsPlusDrive
+			&& (!_prepared.m_containsFlash || _prepared.m_preservePlusDrive))
+			_prepared.m_hardware->exchangePlusDriveState(*m_hardware);
 
 		m_frontPanelPublisher->reset();
 		_prepared.m_hardware->setFrontPanelPublisher(m_frontPanelPublisher);
@@ -1579,25 +1380,31 @@ namespace md
 				[](const uint8_t _byte) { return _byte != 0; }))
 				m_canonicalUserRam = live;
 		}
-		// The prepared machine used the same committed DriveStore (through its
-		// overlay), so retain the live protocol owner and only repoint the new
-		// Sim at it. Reset all per-Sim framing/command state at the boundary.
-		if(m_plusDrive)
-		{
-			m_plusDrive->resetTransaction();
-			m_hardware->getUC().getSim().setPlusDrive(&*m_plusDrive);
-		}
-		else if(m_preparationContext && !m_preparationContext->m_homePath.empty())
-			attachPlusDrive(*m_hardware, m_preparationContext->m_homePath, m_model);
-		// The candidate's overlay has either been rebased into m_plusDrive or
-		// deliberately rejected. Detach the retired Sim before destroying the
-		// endpoint so its pointer can never outlive the object.
-		if(_prepared.m_hardware)
-			_prepared.m_hardware->getUC().getSim().setPlusDrive(nullptr);
-		_prepared.m_plusDrive.reset();
 		m_liveVariantFingerprint = _prepared.m_osVariantFingerprint;
 		m_preservedUserRam = std::move(_prepared.m_preservedUserRam);
+		m_sysexRecorder.interrupt();
+		m_sysexDumpExport.cancel();
 		_prepared.m_committed = true;
+		return true;
+	}
+
+	bool Device::installPlusDrive(const std::vector<uint8_t>& _data, const bool _dirty)
+	{
+		if(m_model != MachineModel::Machinedrum || !m_hardware
+			|| !m_hardware->installPlusDrive(_data, _dirty))
+			return false;
+		if(m_deferredPreparedState && m_deferredPreparedState->m_hardware
+			&& m_deferredPreparedState->m_hardware->installPlusDrive(_data, _dirty))
+			m_deferredPreparedState->m_containsPlusDrive = true;
+		if(m_requestedState)
+		{
+			// Autosave during a pending restore returns the requested bytes. Keep
+			// them coherent with the drive that the restore will finally expose.
+			auto requested = *m_requestedState;
+			if(replacePlusDriveState(requested, _data))
+				m_requestedState = std::make_shared<const std::vector<uint8_t>>(
+					std::move(requested));
+		}
 		return true;
 	}
 
@@ -1660,7 +1467,8 @@ namespace md
 
 	std::optional<SysexImportTicket> Device::beginUserSysexImport()
 	{
-		if(isProjectStateRestorePending() || m_hardware->isMidiSysexTransferActive()) return {};
+		if(isProjectStateRestorePending() || m_hardware->isMidiSysexTransferActive()
+			|| m_sysexRecorder.status().recording) return {};
 		m_sysexTicket = {m_sysexDeviceId, m_hardwareEpoch, m_deferredStateGeneration, m_sysexTicket.request + 1};
 		m_sysexStarted = m_sysexPendingCancelled = false;
 		return m_sysexTicket;
@@ -1674,6 +1482,9 @@ namespace md
 		if(transfer.model() != m_model) return Result::WrongModel;
 		if(isProjectStateRestorePending()) return Result::Restoring;
 		if(!isValid() || !m_hardware->isFirmwareMidiReady()) return Result::NotReady;
+		if(m_hardware->isFactoryFlashInitializationExpected()) return Result::Initializing;
+		// The ticket may predate a recording or export that started while the file dialog was open.
+		if(m_sysexRecorder.status().recording) return Result::Busy;
 		if(!receiveModeConfirmed && (m_model == MachineModel::Monomachine
 			|| transfer.contains(MidiSysexMessageKind::SdsHeader))) return Result::ConfirmationRequired;
 		if(!m_hardware->startMidiSysexTransfer(transfer)) return Result::Busy;
@@ -1756,13 +1567,54 @@ namespace md
 
 	void Device::readMidiOut(std::vector<synthLib::SMidiEvent>& _midiOut)
 	{
+		const auto machineOutput = _midiOut.size();
 		m_hardware->readMidiOut(_midiOut);
+		if(m_sysexRecorder.capturing())
+			m_sysexRecorder.capture(_midiOut, machineOutput, m_hardware->midiTxOverflowCount());
+		if(!m_sysexDumpExport.running())
+			return;
+		if(const auto request = m_sysexDumpExport.service(_midiOut, machineOutput))
+		{
+			synthLib::SMidiEvent event(synthLib::MidiEventSource::Editor);
+			event.sysex.assign(request->begin(), request->end());
+			if(!m_hardware->scheduleMidi(event, getExtraLatencySamples()))
+				m_sysexDumpExport.cancel();
+		}
+	}
+
+	bool Device::startSysexDumpExport(const SysexDumpScope _scope, const bool _saveKitFirst,
+		std::vector<uint8_t>& _storage)
+	{
+		// Saving the kit writes to the machine, which first-run storage initialization must not see: it
+		// would count as user interaction and write flash the firmware is still setting up.
+		if(m_sysexDumpExport.running() || !m_hardware->isFirmwareMidiReady()
+			|| (_saveKitFirst && m_hardware->isFactoryFlashInitializationExpected())
+			|| !startSysexRecording(_storage))
+			return false;
+		return m_sysexDumpExport.start(_scope, _saveKitFirst);
+	}
+
+	bool Device::startSysexRecording(std::vector<uint8_t>& _storage)
+	{
+		if(!isValid() || isProjectStateRestorePending() || m_hardware->isMidiSysexTransferActive())
+			return false;
+		return m_sysexRecorder.start(_storage, m_hardware->midiTxOverflowCount());
+	}
+
+	bool Device::stopSysexRecording(std::vector<uint8_t>& _bytes, MidiSysexRecordingStatus& _status)
+	{
+		m_sysexDumpExport.cancel();
+		const bool stopped = m_sysexRecorder.stop(_bytes, _status);
+		if(stopped)
+			m_sysexDumpExport.reset();
+		return stopped;
 	}
 
 	void Device::processAudio(const synthLib::TAudioInputs& _inputs, const synthLib::TAudioOutputs& _outputs, const size_t _samples)
 	{
 		m_hardware->processAudio(_inputs, _outputs,
 			static_cast<uint32_t>(_samples), getExtraLatencySamples());
+		m_sysexDumpExport.advance(_samples);
 		if(m_deferredPreparedState && m_deferredPreparedState->m_hardware
 			&& m_deferredPreparedState->m_hardware->isProjectStateRestorePending())
 		{

@@ -2,6 +2,7 @@
 
 #include "mdController.h"
 #include "mdPluginEditorState.h"
+#include "mdStandalonePlusDrivePersistence.h"
 #include "mdStorageImage.h"
 
 // ReSharper disable once CppUnusedIncludeDirective
@@ -11,6 +12,7 @@
 #include "mdLib/mddevice.h"
 #include "mdLib/mdosimage.h"
 #include "mdLib/mdosvariant.h"
+#include "mdLib/mdplusdrive.h"
 #include "mdLib/mdromloader.h"
 #include "mdLib/mdstate.h"
 #include "mdLib/mdpanel.h"
@@ -18,6 +20,7 @@
 #include <cstdio>
 
 #include "synthLib/deviceException.h"
+#include "synthLib/romLoader.h"
 
 #include "baseLib/binarystream.h"
 #include "baseLib/filesystem.h"
@@ -67,14 +70,35 @@ namespace
 	constexpr auto g_defaultModel = md::MachineModel::Machinedrum;
 	#endif
 
+	#ifndef GEARMULATOR_STANDALONE_PROFILE
+	#define GEARMULATOR_STANDALONE_PROFILE ""
+	#endif
+
+	// A profile build (GEARMULATOR_STANDALONE_PROFILE in CMake) appends the profile to every name that locates
+	// settings or data, so it never shares them with a normal build.
+	std::string withProfile(const char* const _name)
+	{
+		const std::string profile = GEARMULATOR_STANDALONE_PROFILE;
+		return profile.empty() ? std::string(_name) : std::string(_name) + " " + profile;
+	}
+
 	const char* productName(const md::MachineModel _model)
 	{
-		return _model == md::MachineModel::Monomachine ? "Gearmulator MM" : "Gearmulator MD";
+		static const auto monomachine = withProfile("Gearmulator MM");
+		static const auto machinedrum = withProfile("Gearmulator MD");
+		return (_model == md::MachineModel::Monomachine ? monomachine : machinedrum).c_str();
+	}
+
+	const char* baseDataFolderName(const md::MachineModel _model)
+	{
+		return _model == md::MachineModel::Monomachine ? "Monomachine" : "Machinedrum";
 	}
 
 	const char* dataFolderName(const md::MachineModel _model)
 	{
-		return _model == md::MachineModel::Monomachine ? "Monomachine" : "Machinedrum";
+		static const auto monomachine = withProfile(baseDataFolderName(md::MachineModel::Monomachine));
+		static const auto machinedrum = withProfile(baseDataFolderName(md::MachineModel::Machinedrum));
+		return (_model == md::MachineModel::Monomachine ? monomachine : machinedrum).c_str();
 	}
 
 	juce::PropertiesFile::Options getOptions(const md::MachineModel _model,
@@ -86,7 +110,7 @@ namespace
 		opts.applicationName = _ephemeral
 			? juce::String("DSP56300EmulatorMachineRackEditorIdentityTest_") + suffix
 				+ "_" + juce::Uuid().toString()
-			: juce::String("DSP56300Emulator") + suffix;
+			: juce::String(withProfile((std::string("DSP56300Emulator") + suffix).c_str()));
 		opts.filenameSuffix = ".settings";
 		opts.folderName = opts.applicationName;
 		opts.osxLibrarySubFolder = "Application Support/" + opts.applicationName;
@@ -124,6 +148,12 @@ namespace mdJucePlugin
 			baseLib::ChunkWriter chunk(_stream, "OSV ", 1);
 			_stream.write(getOsVariantFingerprint());
 		}
+		if(m_panelMidi)
+		{
+			const auto text = m_panelMidi->getProjectState();
+			baseLib::ChunkWriter chunk(_stream, "PMID", 1);
+			_stream.write(std::vector<uint8_t>(text.begin(), text.end()));
+		}
 		const auto& controller = dynamic_cast<const Controller&>(getController());
 		const auto snapshot = controller.createAutomationSnapshot();
 		if(!snapshot.empty())
@@ -156,6 +186,16 @@ namespace mdJucePlugin
 			auto& controller = dynamic_cast<Controller&>(getController());
 			(void)controller.restoreAutomationSnapshot(snapshot);
 		});
+		_reader.add("PMID", 1, [this](baseLib::BinaryStream& _stream, uint32_t)
+		{
+			std::vector<uint8_t> text;
+			_stream.read(text);
+			if(m_panelMidi)
+				m_panelMidi->setProjectState(std::string(text.begin(), text.end()));
+		});
+		// Keys held from MIDI belong to the session that is being replaced.
+		if(m_panelMidi)
+			m_panelMidi->requestReleaseAll();
 		_reader.add("RAMF", 1, [this](baseLib::BinaryStream& _stream, uint32_t)
 		{
 			m_ramRecordingModeChunkSeen = true;
@@ -168,6 +208,22 @@ namespace mdJucePlugin
 
 	bool AudioPluginAudioProcessor::loadCustomData(const std::vector<uint8_t>& _sourceBuffer)
 	{
+		// The standalone checkpoint, not JUCE's filterState, owns the standalone
+		// +Drive once it exists. Preserve it across the filterState load.
+		std::unique_lock<std::mutex> operationLock;
+		uint64_t preservedEpoch = 0;
+		uint64_t preservedGeneration = 0;
+		bool preservedDirty = false;
+		std::vector<uint8_t> preservedDrive;
+		bool preserveStandaloneDrive = false;
+		if(m_standalonePlusDrive)
+		{
+			operationLock = std::unique_lock<std::mutex>(m_storageLoadMutex);
+			preserveStandaloneDrive = m_standalonePlusDrive->authoritative()
+				&& capturePlusDrivePersistenceSnapshot(true, preservedEpoch,
+					preservedGeneration, preservedDirty, preservedDrive);
+		}
+
 		const auto previous = getRamRecordingMode();
 		m_ramRecordingModeChunkSeen = false;
 		const bool result = jucePluginEditorLib::Processor::loadCustomData(_sourceBuffer);
@@ -178,6 +234,40 @@ namespace mdJucePlugin
 		}
 		if(m_model == md::MachineModel::Machinedrum && !m_ramRecordingModeChunkSeen)
 			setRamRecordingMode(md::RamRecordingMode::Original);
+		if(!m_standalonePlusDrive)
+			return true;
+
+		if(preserveStandaloneDrive)
+		{
+			bool missedBoot = false;
+			const bool restored = getPlugin().withDeviceLocked(
+				[&](synthLib::Device* const _device)
+				{
+					auto* const device = dynamic_cast<md::Device*>(_device);
+					if(!device || !device->installPlusDrive(preservedDrive, preservedDirty))
+						return false;
+					missedBoot = device->getHardware().isPlusDriveConnected()
+						&& device->getHardware().hasFirmwareStarted();
+					return true;
+				});
+			if(!restored)
+			{
+				m_standalonePlusDrive->blockWrites(
+					"Standalone state loaded, but its authoritative +Drive could not be restored");
+				return false;
+			}
+			if(preservedDirty)
+				m_standalonePlusDrive->requestFlush();
+			operationLock.unlock();
+			if(missedBoot)
+				rebootForPlusDrive();
+		}
+		else
+		{
+			// First launch after upgrading from alpha.7/alpha.8: when no dedicated
+			// checkpoint exists, adopt a +Drive carried by filterState exactly once.
+			m_standalonePlusDrive->requestFlush(true);
+		}
 		return true;
 	}
 
@@ -388,7 +478,7 @@ namespace mdJucePlugin
 		const bool _enterBootMode, juce::String& _result)
 	{
 		_result.clear();
-		std::unique_lock operationLock(m_bootModeMutex, std::try_to_lock);
+		std::unique_lock operationLock(m_storageLoadMutex, std::try_to_lock);
 		if(!operationLock.owns_lock())
 		{
 			_result = "A reboot is already in progress";
@@ -487,6 +577,284 @@ namespace mdJucePlugin
 		return true;
 	}
 
+	bool AudioPluginAudioProcessor::rebootWithPlusDrive(
+		const std::vector<uint8_t>* const _replacement, const juce::String& _operation,
+		juce::String& _result)
+	{
+		_result.clear();
+		if(m_model != md::MachineModel::Machinedrum)
+		{
+			_result = "+Drive operations are only supported by Gearmulator MD";
+			return false;
+		}
+		if(_replacement && (_replacement->size() > md::g_plusDriveMaxSerializedBytes
+			|| _replacement->empty() || !md::PlusDrive::validateStorage(*_replacement)))
+		{
+			_result = "The replacement is not a valid bounded sparse +Drive image";
+			return false;
+		}
+		if(_replacement && m_standalonePlusDrive && !m_standalonePlusDrive->ownsWriter())
+		{
+			_result = "Another standalone instance owns the persistent +Drive. This instance cannot replace it";
+			return false;
+		}
+		std::unique_lock operationLock(m_storageLoadMutex, std::try_to_lock);
+		if(!operationLock.owns_lock())
+		{
+			_result = "Another machine-storage operation is already running";
+			return false;
+		}
+
+		md::Device* liveDevice = nullptr;
+		uint64_t liveEpoch = 0;
+		bool busy = false;
+		std::vector<uint8_t> originalState;
+		md::FactoryFlashSnapshot factoryFlash;
+		std::shared_ptr<const md::Device::PreparationContext> preparationContext;
+		const bool captured = getPlugin().withDeviceLocked(
+			[&](synthLib::Device* const _device)
+			{
+				auto* const device = dynamic_cast<md::Device*>(_device);
+				if(!device || device->getModel() != md::MachineModel::Machinedrum
+					|| !device->isValid())
+					return false;
+				// A pending restore or first-run initialization is followed by its own
+				// reboot. Replacing the machine underneath it could lose either.
+				if(device->isProjectStateRestorePending()
+					|| device->getHardware().isFactoryFlashInitializationExpected())
+				{
+					busy = true;
+					return false;
+				}
+				liveDevice = device;
+				liveEpoch = device->hardwareEpoch();
+				preparationContext = device->getPreparationContext();
+				(void)device->getHardware().copyFactoryFlashSnapshot(factoryFlash);
+				return device->getState(originalState, synthLib::StateTypeGlobal);
+			});
+		if(!captured || !preparationContext)
+		{
+			_result = _operation + " was not applied. " + (busy
+				? "Wait until the Machinedrum has finished starting or loading the project"
+				: "The local Machinedrum state could not be captured");
+			return false;
+		}
+
+		// All encoding, validation and Hardware construction stays outside the
+		// Plugin lock. The live machine keeps running meanwhile.
+		auto replacementState = originalState;
+		if(_replacement && !md::replacePlusDriveState(replacementState, *_replacement))
+		{
+			_result = _operation + " was not applied. The current project state could not accept the +Drive image";
+			return false;
+		}
+		std::string prepareError;
+		auto prepared = md::Device::prepareState(preparationContext, replacementState,
+			synthLib::StateTypeGlobal, factoryFlash, &prepareError);
+		if(!prepared)
+		{
+			_result = _operation + " was not applied. " + juce::String(prepareError);
+			return false;
+		}
+
+		juce::String commitError;
+		const bool committed = getPlugin().withDeviceLocked(
+			[&](synthLib::Device* const _device)
+			{
+				auto* const device = dynamic_cast<md::Device*>(_device);
+				if(device != liveDevice || !device || device->hardwareEpoch() != liveEpoch)
+				{
+					commitError = "The machine changed while the replacement was preparing";
+					return false;
+				}
+				std::vector<uint8_t> currentState;
+				if(!device->getState(currentState, synthLib::StateTypeGlobal)
+					|| currentState != originalState)
+				{
+					commitError = "Machine storage was edited while the replacement was preparing; try again";
+					return false;
+				}
+				return device->commitPreparedState(*prepared);
+			});
+		// A successful commit leaves the retired Hardware here. Release it only
+		// after the Plugin lock has been dropped.
+		prepared.reset();
+		if(!committed)
+		{
+			_result = _operation + " was not applied. " + commitError;
+			return false;
+		}
+		if(hasController())
+			getController().onStateLoaded();
+		updateHostDisplay(juce::AudioProcessorListener::ChangeDetails()
+			.withNonParameterStateChanged(true));
+		if(_replacement && m_standalonePlusDrive)
+			m_standalonePlusDrive->allowReplacementAndFlush();
+		_result = _operation + " applied; the Machinedrum rebooted";
+		return true;
+	}
+
+	bool AudioPluginAudioProcessor::importPlusDriveImage(const juce::File& _source,
+		juce::String& _result)
+	{
+		std::vector<uint8_t> replacement;
+		if(!storageImage::readPlusDrive(_source, replacement, _result))
+			return false;
+		return rebootWithPlusDrive(&replacement,
+			"+Drive image '" + _source.getFileName() + "'", _result);
+	}
+
+	bool AudioPluginAudioProcessor::exportPlusDriveImage(const juce::File& _target,
+		juce::String& _result)
+	{
+		_result.clear();
+		if(m_model != md::MachineModel::Machinedrum)
+		{
+			_result = "+Drive images are only supported by Gearmulator MD";
+			return false;
+		}
+		std::unique_lock operationLock(m_storageLoadMutex, std::try_to_lock);
+		if(!operationLock.owns_lock())
+		{
+			_result = "Another machine-storage operation is already running";
+			return false;
+		}
+		std::vector<uint8_t> data;
+		const bool captured = getPlugin().withDeviceLocked(
+			[&](synthLib::Device* const _device)
+			{
+				auto* const device = dynamic_cast<md::Device*>(_device);
+				if(!device || device->getModel() != md::MachineModel::Machinedrum)
+					return false;
+				data = device->getHardware().copyPlusDriveData();
+				return true;
+			});
+		if(!captured)
+		{
+			_result = "The local +Drive could not be captured";
+			return false;
+		}
+		if(data.empty())
+		{
+			_result = "No +Drive is connected. Create or import one first";
+			return false;
+		}
+		if(!storageImage::writePlusDriveAtomically(_target, data, _result))
+			return false;
+		_result = "+Drive image exported atomically to " + _target.getFullPathName();
+		return true;
+	}
+
+	bool AudioPluginAudioProcessor::resetPlusDrive(juce::String& _result)
+	{
+		const auto blank = md::PlusDrive().copyStorage();
+		return rebootWithPlusDrive(&blank, "Blank +Drive", _result);
+	}
+
+	bool AudioPluginAudioProcessor::rebootMachinedrum(juce::String& _result)
+	{
+		return rebootWithPlusDrive(nullptr, "Reboot", _result);
+	}
+
+	juce::String AudioPluginAudioProcessor::getPlusDrivePersistenceStatus() const
+	{
+		return m_standalonePlusDrive
+			? m_standalonePlusDrive->status()
+			: "Project-owned +Drive; saved with the host project";
+	}
+
+	void AudioPluginAudioProcessor::initializeStandalonePlusDrivePersistence()
+	{
+		if(m_model != md::MachineModel::Machinedrum
+			|| (wrapperType != juce::AudioProcessor::wrapperType_Standalone
+				&& m_standalonePlusDriveFile == juce::File()))
+			return;
+		const auto file = m_standalonePlusDriveFile != juce::File()
+			? m_standalonePlusDriveFile
+			: juce::File(juce::String::fromUTF8(getDataFolder().c_str()))
+				.getChildFile("nvram").getChildFile("md-plusdrive-standalone-v1.mdpd");
+		m_standalonePlusDrive = std::make_unique<StandalonePlusDrivePersistence>(
+			file, m_storageLoadMutex,
+			[this](const bool _includeData,
+				StandalonePlusDrivePersistence::Snapshot& _snapshot)
+			{
+				return capturePlusDrivePersistenceSnapshot(_includeData,
+					_snapshot.hardwareEpoch, _snapshot.generation, _snapshot.dirty,
+					_snapshot.data);
+			},
+			[this](const uint64_t _epoch, const uint64_t _generation)
+			{
+				acknowledgePlusDrivePersistence(_epoch, _generation);
+			});
+		const auto started = m_standalonePlusDrive->start();
+		if(!started.hasInitialImage)
+			return;
+		const bool installed = getPlugin().withDeviceLocked(
+			[&](synthLib::Device* const _device)
+			{
+				auto* const device = dynamic_cast<md::Device*>(_device);
+				return device && device->installPlusDrive(started.initialImage, false);
+			});
+		if(!installed)
+		{
+			m_standalonePlusDrive->blockWrites(
+				"The standalone +Drive checkpoint was valid but could not be installed");
+			return;
+		}
+		const bool missedBoot = getPlugin().withDeviceLocked(
+			[](synthLib::Device* const _device)
+			{
+				auto* const device = dynamic_cast<md::Device*>(_device);
+				return device && device->getHardware().isPlusDriveConnected()
+					&& device->getHardware().hasFirmwareStarted();
+			});
+		if(missedBoot)
+			rebootForPlusDrive();
+	}
+
+	void AudioPluginAudioProcessor::rebootForPlusDrive()
+	{
+		juce::String result;
+		if(!rebootMachinedrum(result))
+			std::fprintf(stderr, "[MD] +Drive reboot failed: %s\n", result.toRawUTF8());
+	}
+
+	bool AudioPluginAudioProcessor::capturePlusDrivePersistenceSnapshot(
+		const bool _includeData, uint64_t& _epoch, uint64_t& _generation,
+		bool& _dirty, std::vector<uint8_t>& _data)
+	{
+		return getPlugin().withDeviceLocked(
+			[&](synthLib::Device* const _device)
+			{
+				auto* const device = dynamic_cast<md::Device*>(_device);
+				// Nothing to checkpoint while no +Drive is connected, or while a
+				// restore has not yet exposed its final machine.
+				if(!device || device->getModel() != md::MachineModel::Machinedrum
+					|| device->isProjectStateRestorePending()
+					|| !device->getHardware().hasPlusDrive())
+					return false;
+				auto& hardware = device->getHardware();
+				_epoch = device->hardwareEpoch();
+				_generation = hardware.plusDriveGeneration();
+				_dirty = hardware.plusDriveDirty();
+				if(_includeData)
+					_data = hardware.copyPlusDriveData();
+				return true;
+			});
+	}
+
+	void AudioPluginAudioProcessor::acknowledgePlusDrivePersistence(
+		const uint64_t _epoch, const uint64_t _generation)
+	{
+		getPlugin().withDeviceLocked([&](synthLib::Device* const _device)
+		{
+			auto* const device = dynamic_cast<md::Device*>(_device);
+			if(device && device->getModel() == md::MachineModel::Machinedrum
+				&& device->hardwareEpoch() == _epoch)
+				device->getHardware().markPlusDrivePersisted(_generation);
+		});
+	}
+
 	AudioPluginAudioProcessor::AudioPluginAudioProcessor(const md::MachineModel _model)
 		: AudioPluginAudioProcessor(_model, std::vector<uint8_t>{})
 	{
@@ -507,14 +875,17 @@ namespace mdJucePlugin
 	AudioPluginAudioProcessor::AudioPluginAudioProcessor(const md::MachineModel _model,
 		EphemeralConfig _config, const bool _allowMcpServer) :
 		AudioPluginAudioProcessor(_model, std::vector<uint8_t>{}, _allowMcpServer, true,
-			std::move(_config.deviceHomePath))
+			std::move(_config.deviceHomePath), std::move(_config.standalonePlusDriveFile),
+			std::move(_config.rescueFolder))
 	{
 	}
 
 	AudioPluginAudioProcessor::AudioPluginAudioProcessor(const md::MachineModel _model,
 		std::vector<uint8_t> _initialPatchRam, const bool _allowMcpServer,
 		const bool _ephemeralConfig,
-		std::optional<std::string> _deviceHomePath) :
+		std::optional<std::string> _deviceHomePath,
+		juce::File _standalonePlusDriveFile,
+		std::optional<std::string> _rescueFolder) :
 		Processor(createBusesProperties(),
 			getOptions(_model, _ephemeralConfig), makeProcessorProperties(_model),
 			_allowMcpServer, _ephemeralConfig
@@ -523,7 +894,17 @@ namespace mdJucePlugin
 		, m_model(_model)
 		, m_initialPatchRam(std::move(_initialPatchRam))
 		, m_deviceHomePath(std::move(_deviceHomePath))
+		, m_standalonePlusDriveFile(std::move(_standalonePlusDriveFile))
+		, m_rescueFolder(_ephemeralConfig ? std::move(_rescueFolder)
+			: std::optional<std::string>(getDataFolder() + "rescued-projects"))
 	{
+		// A profile build keeps its own data folder, but finds firmware in the normal build's roms folder too.
+		if(*GEARMULATOR_STANDALONE_PROFILE)
+		{
+			const auto normalRoms = juce::File(juce::String::fromUTF8(getDataFolder().c_str())).getParentDirectory()
+				.getChildFile(baseDataFolderName(_model)).getChildFile("roms");
+			synthLib::RomLoader::addSearchPath(normalRoms.getFullPathName().toStdString() + "/");
+		}
 		if(m_model == md::MachineModel::Machinedrum)
 			m_ramRecordingMode.store(
 				static_cast<uint8_t>(md::RamRecordingMode::CompleteTail),
@@ -548,6 +929,7 @@ namespace mdJucePlugin
 		setRamRecordingMode(getRamRecordingMode());
 		const auto latencyBlocks = getConfig().getIntValue("latencyBlocks", static_cast<int>(getPlugin().getLatencyBlocks()));
 		Processor::setLatencyBlocks(latencyBlocks);
+		initializeStandalonePlusDrivePersistence();
 		m_startupDiagnosticsEnabled = !_ephemeralConfig
 			&& juce::JUCEApplicationBase::isStandaloneApp();
 		if(m_startupDiagnosticsEnabled)
@@ -574,6 +956,48 @@ namespace mdJucePlugin
 		// The environment switch is also useful in hosts without an open editor.
 		if(getPlugin().getRealtimeInstrumentation().isEnabled())
 			setPerformanceDiagnosticsEnabled(true);
+		// Test instances keep their bindings in memory only.
+		m_panelMidi = std::make_unique<panelMidi::Service>(m_model, _ephemeralConfig ? std::string()
+			: juce::File(getDataFolder()).getChildFile(m_model == md::MachineModel::Monomachine
+				? "panelMidi_Monomachine.txt" : "panelMidi_Machinedrum.txt").getFullPathName().toStdString(),
+			m_panelRows, [this](const uint8_t _command, const uint8_t _argument)
+			{
+				return sendPanelEvent(_command, _argument);
+			});
+	}
+
+	bool AudioPluginAudioProcessor::consumeMidiInput(const synthLib::SMidiEvent& _ev)
+	{
+		if(!m_panelMidi)
+			return false;
+		// Parameter MIDI Learn comes first. This runs where the translator itself
+		// does, from the same addMidiEvent call.
+		bool reserved = false;
+		if(auto* const translator = getMidiLearnTranslator())
+		{
+			if(translator->isLearning())
+				return false;
+			reserved = translator->getPreset().findMapping(_ev) != nullptr;
+		}
+		return m_panelMidi->intercept(_ev.a, _ev.b, _ev.c, reserved);
+	}
+
+	bool AudioPluginAudioProcessor::sendPanelEvent(const uint8_t _command, const uint8_t _argument)
+	{
+		auto& plugin = getPlugin();
+		auto& diagnostics = plugin.getRealtimeInstrumentation();
+		const auto model = static_cast<uint32_t>(m_model);
+		const auto token = diagnostics.beginPanelInput(model, _command, _argument);
+		const auto accepted = plugin.withDeviceLocked(
+			[&](synthLib::Device* const _device)
+			{
+				auto* const device = dynamic_cast<md::Device*>(_device);
+				if(!device)
+					return false;
+				return device->sendPanelEvent(_command, _argument);
+			});
+		diagnostics.endPanelInput(token, model, _command, _argument, accepted);
+		return accepted;
 	}
 
 	juce::AudioProcessor::BusesProperties AudioPluginAudioProcessor::createBusesProperties()
@@ -592,6 +1016,10 @@ namespace mdJucePlugin
 	AudioPluginAudioProcessor::~AudioPluginAudioProcessor()
 	{
 		stopTimer();
+		// Final standalone checkpoint flush while the device still exists.
+		if(m_standalonePlusDrive)
+			m_standalonePlusDrive->stop();
+		m_standalonePlusDrive.reset();
 		m_performanceReport.reset();
 		destroyEditorState();
 	}
@@ -805,8 +1233,96 @@ namespace mdJucePlugin
 		if(error.empty() || generation == m_reportedRestoreFailureGeneration)
 			return false;
 		m_reportedRestoreFailureGeneration = generation;
+		if(std::string rescued; rescueUnloadedState(generation, rescued))
+			error += "\n\nThe project that could not be loaded was kept in " + rescued + ", so it is not lost.";
 		reportProjectStateRestoreFailure(error);
 		return true;
+	}
+
+	bool AudioPluginAudioProcessor::rescueUnloadedState(const uint64_t _generation, std::string& _path)
+	{
+		const std::lock_guard lock(m_incomingStateMutex);
+		if(m_rescuedGeneration == _generation)
+		{
+			_path = m_rescuedProjectPath;
+			return !_path.empty();
+		}
+		if(m_incomingState.empty() || !m_rescueFolder)
+			return false;
+		const auto folder = juce::File(juce::String::fromUTF8(m_rescueFolder->c_str()));
+		if(!folder.createDirectory())
+			return false;
+		// Written in the format getStateInformation produces, so it can be loaded back as a project.
+		const auto file = folder.getChildFile(juce::String(std::string(productName(m_model)))
+			+ " " + juce::Time::getCurrentTime().formatted("%Y-%m-%d %H-%M-%S") + ".state")
+			.getNonexistentSibling();
+		if(!file.replaceWithData(m_incomingState.data(), m_incomingState.size()))
+			return false;
+		m_rescuedGeneration = _generation;
+		m_rescuedProjectPath = file.getFullPathName().toStdString();
+		_path = m_rescuedProjectPath;
+		std::fprintf(stderr, "[MD] kept the project that failed to load in %s\n", _path.c_str());
+		return true;
+	}
+
+	std::string AudioPluginAudioProcessor::getRescuedProjectPath() const
+	{
+		const std::lock_guard lock(m_incomingStateMutex);
+		return m_rescuedProjectPath;
+	}
+
+	void AudioPluginAudioProcessor::setStateInformation(const void* const _data, const int _sizeInBytes)
+	{
+		if(_data && _sizeInBytes > 0)
+		{
+			const std::lock_guard lock(m_incomingStateMutex);
+			const auto* const bytes = static_cast<const uint8_t*>(_data);
+			m_incomingState.assign(bytes, bytes + _sizeInBytes);
+		}
+		Processor::setStateInformation(_data, _sizeInBytes);
+	}
+
+	void AudioPluginAudioProcessor::getStateInformation(juce::MemoryBlock& _destData)
+	{
+		bool running = false;
+		bool loaded = false;
+		std::optional<uint64_t> failedGeneration;
+		getPlugin().withDeviceLocked([&](synthLib::Device* const _device)
+		{
+			auto* const device = dynamic_cast<md::Device*>(_device);
+			running = device && device->isValid();
+			if(!running)
+				return;
+			const auto status = device->projectStateRestoreStatus();
+			loaded = status == md::Device::ProjectStateRestoreStatus::Idle;
+			if(status == md::Device::ProjectStateRestoreStatus::Failed)
+				failedGeneration = device->deferredStateGeneration();
+		});
+		// Once the project is running, what the machine holds is newer than the copy handed in.
+		if(loaded)
+		{
+			const std::lock_guard lock(m_incomingStateMutex);
+			m_incomingState.clear();
+			m_incomingState.shrink_to_fit();
+		}
+
+		// A failed project is kept before this save replaces it with what is running now, even if the
+		// window closes before the error message had a chance to appear.
+		if(failedGeneration)
+		{
+			std::string rescued;
+			rescueUnloadedState(*failedGeneration, rescued);
+		}
+		if(!running)
+		{
+			const std::lock_guard lock(m_incomingStateMutex);
+			if(!m_incomingState.empty())
+			{
+				_destData.append(m_incomingState.data(), m_incomingState.size());
+				return;
+			}
+		}
+		Processor::getStateInformation(_destData);
 	}
 
 	bool AudioPluginAudioProcessor::serviceProjectStateRestore()
@@ -933,7 +1449,29 @@ namespace mdJucePlugin
 		if(serviceProjectStateRestore())
 			return;
 		(void)serviceBootModeArmed();
-		(void)serviceFactoryInitialization();
+		if(serviceFactoryInitialization())
+			return;
+		(void)serviceFormattedPlusDriveReboot();
+	}
+
+	bool AudioPluginAudioProcessor::serviceFormattedPlusDriveReboot()
+	{
+		if(m_model != md::MachineModel::Machinedrum)
+			return false;
+		const bool pending = getPlugin().withDeviceLocked([](synthLib::Device* const _device)
+		{
+			const auto* const device = dynamic_cast<const md::Device*>(_device);
+			return device && device->isValid() && !device->isProjectStateRestorePending()
+				&& device->getHardware().isPlusDriveFormatRebootPending();
+		});
+		if(!pending)
+			return false;
+		// The firmware finished formatting a blank +Drive and waits at PLEASE REBOOT for a
+		// power cycle a plug-in user cannot give it. Reboot the way the Reboot action does.
+		juce::String result;
+		const bool rebooted = rebootWithPlusDrive(nullptr, "Reboot after +Drive format", result);
+		std::fprintf(stderr, "[MD] %s\n", result.toRawUTF8());
+		return rebooted;
 	}
 
 	jucePluginEditorLib::PluginEditorState* AudioPluginAudioProcessor::createEditorState()
@@ -944,6 +1482,13 @@ namespace mdJucePlugin
 	synthLib::Device* AudioPluginAudioProcessor::createDevice()
 	{
 		synthLib::DeviceCreateParams params;
+		return newDevice(params);
+	}
+
+	synthLib::Device* AudioPluginAudioProcessor::newDevice(const synthLib::DeviceCreateParams& _params)
+	{
+		// The model and home path always come from this processor; the remaining fields from the caller
+		synthLib::DeviceCreateParams params = _params;
 		params.customData = md::deviceCustomData(m_model);
 		params.homePath = getDeviceHomePath();
 		// A remembered OS selection names the exact variant image to boot.
